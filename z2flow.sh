@@ -374,8 +374,42 @@ fetch_strategy_list() {
         printf "${C_RED}[!] Не удалось получить список стратегий с GitHub.${C_RESET}\n"
         return 1
     fi
-    # Extract all general*.bat names from compact JSON without jq
-    tr ',' '\n' < "$json_file" | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(general[^"]*\.bat\)".*/\1/p' | sort -u > "$list_file"
+    # Extract all general*.bat names from compact JSON and apply natural human sort
+    # Order: general.bat -> ALT, ALT2..ALT14 -> EXP -> FAKE TLS AUTO, ALT, ALT2.. -> SIMPLE FAKE, ALT, ALT2..
+    tr ',' '\n' < "$json_file" | \
+        sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(general[^"]*\.bat\)".*/\1/p' | \
+        sort -u | \
+        awk '
+        {
+            name = $0
+            key = name
+            sub(/\.bat$/, "", key)
+            if (key == "general") {
+                printf "0000|%s\n", name
+                next
+            }
+            sub(/^general \(/, "", key)
+            sub(/\)$/, "", key)
+            # Base name without ALT sorts before ALT, ALT before ALT2..ALT14
+            if (key ~ /^ALT$/) {
+                printf "0100_0001|%s\n", name
+            } else if (key ~ /^ALT[0-9]+$/) {
+                n = key; sub(/^ALT/, "", n)
+                printf "0100_%04d|%s\n", n + 0, name
+            } else if (key == "EXP") {
+                printf "0200_0000|%s\n", name
+            } else if (key ~ / ALT[0-9]+$/) {
+                base = key; sub(/ ALT[0-9]+$/, "", base)
+                n = key; sub(/^.* ALT/, "", n)
+                printf "0300_%s_%04d|%s\n", base, n + 0, name
+            } else if (key ~ / ALT$/) {
+                base = key; sub(/ ALT$/, "", base)
+                printf "0300_%s_0001|%s\n", base, name
+            } else {
+                printf "0300_%s_0000|%s\n", key, name
+            }
+        }
+        ' | sort | cut -d'|' -f2 > "$list_file"
     if [ ! -s "$list_file" ]; then
         printf "${C_RED}[!] Список .bat стратегий пуст.${C_RESET}\n"
         return 1
