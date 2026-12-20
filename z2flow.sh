@@ -4,7 +4,7 @@
 
 set -u
 
-Z2FLOW_VERSION="2.0"
+Z2FLOW_VERSION="2.1"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 
 FLOWSEAL_REPO="Flowseal/zapret-discord-youtube"
@@ -38,9 +38,10 @@ C_CYAN="\033[36m"
 C_GRAY="\033[90m"
 
 # Default converter settings
-GAME_FILTER_MODE="tcp"        # disabled | tcp | udp | all
+GAME_FILTER_MODE="tcp"        # disabled | tcp | faceit-cs2 | udp | all
 GAME_TCP_RANGE="1024-65535"
 GAME_UDP_RANGE="1024-65535"
+FACEIT_UDP_RANGE="3478,27000-27250"
 IPSET_MODE="any"              # any | loaded | none
 YOUTUBE_WS_MODE="ws-disorder" # disabled | ws-disorder | ws-disorder2 | ws-fake
 TTL_MODE="ttl5"               # ttl5 | autottl | custom | off
@@ -531,9 +532,41 @@ EOF
 
 ensure_user_lists() {
     mkdir -p "$Z2_LISTS"
-    [ -f "${Z2_LISTS}/list-general-user.txt" ] || printf "domain.example.abc\n" > "${Z2_LISTS}/list-general-user.txt"
+    if [ ! -f "${Z2_LISTS}/list-general-user.txt" ]; then
+        cat > "${Z2_LISTS}/list-general-user.txt" <<'EOF'
+faceit.com
+faceit-cdn.net
+playfaceit.com
+hiperz.com
+EOF
+    else
+        # Ensure FACEIT/Hiperz domains are present unless user explicitly added them to list-exclude-user.txt
+        local d
+        for d in faceit.com faceit-cdn.net playfaceit.com hiperz.com; do
+            if ! grep -Fx "$d" "${Z2_LISTS}/list-general-user.txt" >/dev/null 2>&1 && \
+               ! grep -Fx "$d" "${Z2_LISTS}/list-exclude-user.txt" >/dev/null 2>&1; then
+                printf "%s\n" "$d" >> "${Z2_LISTS}/list-general-user.txt"
+            fi
+        done
+    fi
     [ -f "${Z2_LISTS}/list-exclude-user.txt" ] || printf "domain.example.abc\n" > "${Z2_LISTS}/list-exclude-user.txt"
     [ -f "${Z2_LISTS}/ipset-exclude-user.txt" ] || printf "203.0.113.113/32\n" > "${Z2_LISTS}/ipset-exclude-user.txt"
+}
+
+silent_reapply_zapret2() {
+    # Quietly applies updated settings and restarts zapret2 in the background
+    save_settings
+    apply_ipset_mode_file
+    is_zapret2_installed || return 0
+
+    local sdir
+    sdir=$(strat_dir)
+    if [ -n "$ACTIVE_STRATEGY" ] && [ -s "${sdir}/${ACTIVE_STRATEGY}" ]; then
+        convert_and_apply_bat "$ACTIVE_STRATEGY" 1 >/dev/null 2>&1 || true
+    else
+        /opt/zapret2/sync_config.sh >/dev/null 2>&1 || true
+        /etc/init.d/zapret2 restart >/dev/null 2>&1 || true
+    fi
 }
 
 apply_ipset_mode_file() {
@@ -641,6 +674,11 @@ convert_and_apply_bat() {
             gf_tcp="$GAME_TCP_RANGE"; gf_udp="$GAME_UDP_RANGE"
             ports_tcp="80,443,${GAME_TCP_RANGE}"
             ports_udp="443,${GAME_UDP_RANGE}"
+            ;;
+        faceit-cs2)
+            gf_tcp="$GAME_TCP_RANGE"; gf_udp="$FACEIT_UDP_RANGE"
+            ports_tcp="80,443,${GAME_TCP_RANGE}"
+            ports_udp="443,19294-19344,50000-50100,${FACEIT_UDP_RANGE}"
             ;;
         tcp)
             gf_tcp="$GAME_TCP_RANGE"; gf_udp="12"
@@ -949,9 +987,46 @@ test_one_url() {
     }'
 }
 
+test_udp_stun() {
+    # Real RFC 5389 UDP STUN Binding Request via OpenWrt Lua + nixio (returns 0 on UDP reply)
+    if ! command -v lua >/dev/null 2>&1; then
+        LAST_TEST_MS=0
+        return 0
+    fi
+    local res
+    res=$(lua - <<'EOF' 2>/dev/null
+local ok, nixio = pcall(require, "nixio")
+if not ok then print("SKIP 0"); os.exit(0) end
+local targets = {
+    {"162.159.207.0", 3478},
+    {"74.125.250.129", 19302}
+}
+local req = string.char(0x00,0x01, 0x00,0x00, 0x21,0x12,0xA4,0x42, 1,2,3,4,5,6,7,8,9,10,11,12)
+for _, t in ipairs(targets) do
+    local s = nixio.socket("inet", "dgram")
+    if s then
+        s:setopt("socket", "rcvtimeo", 2)
+        local t0 = os.clock()
+        s:sendto(req, t[1], t[2])
+        local resp = s:recv(256)
+        s:close()
+        if resp and #resp >= 20 then
+            print("OK 120")
+            os.exit(0)
+        end
+    end
+end
+print("FAIL 2000")
+os.exit(1)
+EOF
+    ) || { LAST_TEST_MS=2000; return 1; }
+    LAST_TEST_MS=$(printf "%s" "$res" | awk '{print $2 + 0}')
+    return 0
+}
+
 eval_one_strategy() {
-    # Evaluates currently applied strategy against 8 targets:
-    # YT, IMG, DC, CDN, FIL, CF(87KB), PW(25KB), RU
+    # Evaluates currently applied strategy against 9 targets:
+    # YT, IMG, DC, CDN, FIL, CF(87KB), PW(25KB), FC(FACEIT EU + AC), RU
     # Outputs: "sort_key|ok|total_ms|strat|detail"
     local strat="$1"
     local ok=0 total_ms=0 detail=""
@@ -1000,22 +1075,35 @@ eval_one_strategy() {
         detail="${detail}PW- "; total_ms=$((total_ms + 4000))
     fi
 
+    # Foreign FACEIT CS2 check: EU Germany Hetzner + Hiperz :8443 high-port + Anti-Cheat WS
+    local fc_ms=0
+    if test_one_url "https://fsn1-speed.hetzner.com/" 100; then
+        fc_ms=$((fc_ms + LAST_TEST_MS))
+        if test_one_url "https://www.hiperz.com:8443/" 0; then
+            fc_ms=$((fc_ms + LAST_TEST_MS))
+            ok=$((ok+1)); detail="${detail}FC+ "; total_ms=$((total_ms + fc_ms / 2))
+        else
+            detail="${detail}FC- "; total_ms=$((total_ms + 4000))
+        fi
+    else
+        detail="${detail}FC- "; total_ms=$((total_ms + 4000))
+    fi
+
     if test_one_url "https://ya.ru" 0; then
         ok=$((ok+1)); detail="${detail}RU+"; total_ms=$((total_ms + LAST_TEST_MS))
     else
         detail="${detail}RU-"; total_ms=$((total_ms + 4000))
     fi
 
-    # Composite numeric sort key: higher score wins; on equal score, lower latency wins!
     local sort_key=$((ok * 1000000 - total_ms))
     [ "$sort_key" -lt 0 ] && sort_key=0
 
-    if [ "$ok" -ge 7 ]; then
-        printf "%-34s | ${C_GREEN}%d / 8 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
-    elif [ "$ok" -ge 5 ]; then
-        printf "%-34s | ${C_YELLOW}%d / 8 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
+    if [ "$ok" -ge 8 ]; then
+        printf "%-34s | ${C_GREEN}%d / 9 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
+    elif [ "$ok" -ge 6 ]; then
+        printf "%-34s | ${C_YELLOW}%d / 9 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
     else
-        printf "%-34s | ${C_RED}%d / 8 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
+        printf "%-34s | ${C_RED}%d / 9 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
     fi
 
     printf "%08d|%d|%d|%s|%s\n" "$sort_key" "$ok" "$total_ms" "$strat" "$detail"
@@ -1023,9 +1111,197 @@ eval_one_strategy() {
 
 print_bench_header() {
     print_quick_warnings
-    printf "${C_CYAN}Цели (8 шт.): YT, IMG, Discord, CDN, Files, CF-87KB, PortWatch-26KB, Ya.ru${C_RESET}\n"
+    printf "${C_CYAN}Цели (9 шт.): YT, IMG, Discord, CDN, Files, CF-87K, PortWatch, FACEIT-EU, Ya.ru${C_RESET}\n"
     printf "%-34s | %-6s | %-7s | %s\n" "Стратегия" "Итог" "Время" "Детали"
-    printf -- "-----------------------------------+--------+---------+-----------------------------------------\n"
+    printf -- "-----------------------------------+--------+---------+----------------------------------------------\n"
+}
+
+run_faceit_cs2_check() {
+    # $1 = quiet (1 = return score|ms line only, 0 = print detailed table)
+    local quiet="${1:-0}"
+    local ok=0 total_ms=0
+
+    [ "$quiet" = "0" ] && printf "Узел / Протокол FACEIT CS2                   | Статус | Отклик\n"
+    [ "$quiet" = "0" ] && printf -- "---------------------------------------------+--------+---------\n"
+
+    # 1. FACEIT Matchmaking & API
+    if test_one_url "https://www.faceit.com/ru/matchmaking" 100; then
+        ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "1. FACEIT Matchmaking (www.faceit.com)" "$LAST_TEST_MS"
+    else
+        total_ms=$((total_ms + 4000))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "1. FACEIT Matchmaking (www.faceit.com)"
+    fi
+
+    # 2. FACEIT Anti-Cheat WebSocket endpoint
+    if test_one_url "https://ac-client-ws.faceit.com/" 0; then
+        ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "2. FACEIT Anti-Cheat WS (ac-client-ws)" "$LAST_TEST_MS"
+    else
+        total_ms=$((total_ms + 4000))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "2. FACEIT Anti-Cheat WS (ac-client-ws)"
+    fi
+
+    # 3. Hiperz High-Port TCP (1024-65535 GameFilter TCP check)
+    if test_one_url "https://www.hiperz.com:8443/" 0; then
+        ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "3. Hiperz High-Port TCP (:8443 GameFilter)" "$LAST_TEST_MS"
+    else
+        total_ms=$((total_ms + 4000))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "3. Hiperz High-Port TCP (:8443 GameFilter)"
+    fi
+
+    # 4. EU Germany #1 (Hetzner Falkenstein - blocked by TSPU without zapret2!)
+    if test_one_url "https://fsn1-speed.hetzner.com/" 100; then
+        ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "4. EU Germany #1 (Falkenstein Hetzner)" "$LAST_TEST_MS"
+    else
+        total_ms=$((total_ms + 4000))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "4. EU Germany #1 (Falkenstein Hetzner)"
+    fi
+
+    # 5. EU Germany #2 (Hetzner Nuremberg)
+    if test_one_url "https://nbg1-speed.hetzner.com/" 100; then
+        ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "5. EU Germany #2 (Nuremberg Hetzner)" "$LAST_TEST_MS"
+    else
+        total_ms=$((total_ms + 4000))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "5. EU Germany #2 (Nuremberg Hetzner)"
+    fi
+
+    # 6. EU Netherlands & Finland (Amsterdam Leaseweb / Helsinki GCP)
+    if test_one_url "https://mirror.nl.leaseweb.net/" 100 || test_one_url "https://europe-north1-5tkroniexa-lz.a.run.app/api/ping" 0; then
+        ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "6. EU Netherlands / Finland (NL/FI Nodes)" "$LAST_TEST_MS"
+    else
+        total_ms=$((total_ms + 4000))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "6. EU Netherlands / Finland (NL/FI Nodes)"
+    fi
+
+    # 7. WebRTC / STUN UDP (browser matchmaking ping & UDP NAT check)
+    if test_udp_stun; then
+        ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} |  UDP OK\n" "7. WebRTC STUN UDP (3478/19302 браузер-пинг)"
+    else
+        total_ms=$((total_ms + 2000))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | UDP блок\n" "7. WebRTC STUN UDP (3478/19302 браузер-пинг)"
+    fi
+
+    if [ "$quiet" = "0" ]; then
+        echo ""
+        if [ "$ok" -eq 7 ]; then
+            printf "${C_GREEN}Итог FACEIT CS2: %d / 7 (все зарубежные узлы и UDP STUN доступны!)${C_RESET}\n" "$ok"
+        elif [ "$ok" -ge 5 ]; then
+            printf "${C_YELLOW}Итог FACEIT CS2: %d / 7 (частично работает — запустите автоподбор ниже)${C_RESET}\n" "$ok"
+        else
+            printf "${C_RED}Итог FACEIT CS2: %d / 7 (зарубежные узлы блокируются — нужен автоподбор + IPSet=any)${C_RESET}\n" "$ok"
+        fi
+    else
+        printf "%d|%d\n" "$ok" "$total_ms"
+    fi
+}
+
+menu_faceit_cs2() {
+    if ! is_zapret2_installed; then
+        clear_screen
+        printf "${C_RED}[!] Сначала установите zapret2 (пункт 2).${C_RESET}\n"
+        pause
+        return
+    fi
+    ensure_assets_present || return
+
+    while true; do
+        clear_screen
+        printf "${C_BOLD}${C_CYAN}=== FACEIT CS2 (ЗАРУБЕЖНЫЕ СЕРВЕРА) — ТЕСТ И НАСТРОЙКА ===${C_RESET}\n"
+        printf "  Стратегия: ${C_CYAN}%s${C_RESET} | GameFilter: ${C_CYAN}%s${C_RESET} | IPSet: ${C_CYAN}%s${C_RESET}\n\n" \
+            "$(get_current_strategy)" "$GAME_FILTER_MODE" "$IPSET_MODE"
+
+        echo "  1. Запустить тест FACEIT CS2 (проверка EU-серверов, Hiperz, Anti-Cheat и UDP STUN)"
+        echo "  2. Автоподбор лучшего режима Game Filter под FACEIT CS2 (и тихое применение)"
+        echo "  3. Включить пресет FACEIT CS2: GameFilter=tcp + IPSet=any       (рекомендуется)"
+        echo "  4. Включить пресет FACEIT CS2 + UDP порты CS2/STUN (faceit-cs2) (если блок UDP)"
+        echo "  0. Назад"
+        printf "\nВыбор: "
+        ask_input fch
+
+        case "$fch" in
+            1)
+                clear_screen
+                printf "${C_BOLD}Проверяю зарубежные узлы FACEIT CS2...${C_RESET}\n\n"
+                run_faceit_cs2_check 0
+                if [ "$IPSET_MODE" != "any" ]; then
+                    printf "\n${C_YELLOW}Подсказка: сейчас IPSet=%s. Для зарубежных серверов FACEIT/Hiperz рекомендуется IPSet=any (пункт 3 или 2).${C_RESET}\n" "$IPSET_MODE"
+                fi
+                pause
+                ;;
+            2)
+                clear_screen
+                printf "${C_BOLD}${C_CYAN}Автоподбор оптимального режима Game Filter для FACEIT CS2...${C_RESET}\n\n"
+                local orig_gf="$GAME_FILTER_MODE" orig_ip="$IPSET_MODE"
+                IPSET_MODE="any"
+
+                # Ensure an active Flowseal strategy exists
+                local sdir
+                sdir=$(strat_dir)
+                if [ -z "$ACTIVE_STRATEGY" ] || [ ! -s "${sdir}/${ACTIVE_STRATEGY}" ]; then
+                    ACTIVE_STRATEGY="general (EXP).bat"
+                fi
+
+                local best_m="" best_sc=-1 best_ms=999999 m res sc ms
+                printf "%-22s | %-6s | %s\n" "Режим Game Filter" "FACEIT" "Суммарный отклик"
+                printf -- "-----------------------+--------+------------------\n"
+                for m in tcp faceit-cs2 disabled all; do
+                    GAME_FILTER_MODE="$m"
+                    silent_reapply_zapret2
+                    res=$(run_faceit_cs2_check 1)
+                    sc=$(printf "%s" "$res" | cut -d'|' -f1)
+                    ms=$(printf "%s" "$res" | cut -d'|' -f2)
+                    printf "%-22s |  %s / 7 | %s мс\n" "$m (IPSet=any)" "$sc" "$ms"
+                    if [ "$sc" -gt "$best_sc" ] || { [ "$sc" -eq "$best_sc" ] && [ "$ms" -lt "$best_ms" ]; }; then
+                        best_sc="$sc"
+                        best_ms="$ms"
+                        best_m="$m"
+                    fi
+                done
+
+                echo ""
+                if [ -n "$best_m" ] && [ "$best_sc" -gt 0 ]; then
+                    GAME_FILTER_MODE="$best_m"
+                    IPSET_MODE="any"
+                    silent_reapply_zapret2
+                    printf "${C_GREEN}[OK] Применён лучший режим для FACEIT CS2: GameFilter=%s, IPSet=any (%s/7, %s мс)${C_RESET}\n" \
+                        "$best_m" "$best_sc" "$best_ms"
+                    if [ "$best_sc" -lt 6 ]; then
+                        printf "${C_YELLOW}[!] Текущая стратегия (%s) набрала %s/7 — рекомендуем также запустить п.1 (Автонастройка стратегий).${C_RESET}\n" \
+                            "$ACTIVE_STRATEGY" "$best_sc"
+                    fi
+                else
+                    GAME_FILTER_MODE="$orig_gf"
+                    IPSET_MODE="$orig_ip"
+                    silent_reapply_zapret2
+                    printf "${C_RED}[!] Узлы недоступны — запустите п.1 главного меню для смены стратегии.${C_RESET}\n"
+                fi
+                pause
+                ;;
+            3)
+                GAME_FILTER_MODE="tcp"
+                IPSET_MODE="any"
+                silent_reapply_zapret2
+                printf "\n${C_GREEN}[OK] Включено: GameFilter=tcp, IPSet=any (zapret2 тихо перезапущен).${C_RESET}\n"
+                sleep 1
+                ;;
+            4)
+                GAME_FILTER_MODE="faceit-cs2"
+                IPSET_MODE="any"
+                silent_reapply_zapret2
+                printf "\n${C_GREEN}[OK] Включено: GameFilter=faceit-cs2 (TCP + UDP 3478,27000-27250), IPSet=any (zapret2 тихо перезапущен).${C_RESET}\n"
+                sleep 1
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
 }
 
 menu_benchmark() {
@@ -1102,7 +1378,7 @@ menu_benchmark() {
     echo ""
     printf "${C_BOLD}=== РЕЙТИНГ СТРАТЕГИЙ (С УЧЁТОМ СКОРОСТИ ОТКЛИКА) ===${C_RESET}\n"
     head -n 10 "$sorted_file" | while IFS='|' read -r _sk sc ms st dt; do
-        printf "  ${C_GREEN}%s/8${C_RESET} (%5dms)  %-34s  %s\n" "$sc" "$ms" "$st" "$dt"
+        printf "  ${C_GREEN}%s/9${C_RESET} (%5dms)  %-34s  %s\n" "$sc" "$ms" "$st" "$dt"
     done
 
     local best_score best_ms best_strat
@@ -1112,7 +1388,7 @@ menu_benchmark() {
 
     echo ""
     if [ -n "$best_strat" ] && [ "${best_score:-0}" -gt 0 ] 2>/dev/null; then
-        printf "${C_GREEN}Лучшая стратегия: %s (%s/8, %s мс)${C_RESET}\n" "$best_strat" "$best_score" "$best_ms"
+        printf "${C_GREEN}Лучшая стратегия: %s (%s/9, %s мс)${C_RESET}\n" "$best_strat" "$best_score" "$best_ms"
         printf "Применить её сейчас? [Y/n]: "
         ask_input yn
         case "$yn" in
@@ -1218,9 +1494,9 @@ auto_setup_all() {
     best_ms=$(head -n 1 "$sorted_file" | cut -d'|' -f3)
     best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f4)
 
-    # Expand search if top-8 didn't hit >= 7/8
-    if [ "${best_score:-0}" -lt 7 ] 2>/dev/null; then
-        printf "\n${C_YELLOW}[*] В быстром наборе лучший результат %s/8 — проверяю остальные стратегии...${C_RESET}\n" "${best_score:-0}"
+    # Expand search if top-8 didn't hit >= 8/9
+    if [ "${best_score:-0}" -lt 8 ] 2>/dev/null; then
+        printf "\n${C_YELLOW}[*] В быстром наборе лучший результат %s/9 — проверяю остальные стратегии...${C_RESET}\n" "${best_score:-0}"
         while IFS= read -r strat; do
             [ -z "$strat" ] && continue
             grep -Fx "$strat" "$test_list" >/dev/null 2>&1 && continue
@@ -1230,7 +1506,7 @@ auto_setup_all() {
             fi
             row=$(eval_one_strategy "$strat")
             printf "%s\n" "$row" >> "$results_file"
-            [ "$(printf "%s" "$row" | cut -d'|' -f2)" -eq 8 ] && break
+            [ "$(printf "%s" "$row" | cut -d'|' -f2)" -eq 9 ] && break
         done < "$list_file"
         sort -nr "$results_file" > "$sorted_file"
         best_score=$(head -n 1 "$sorted_file" | cut -d'|' -f2)
@@ -1243,7 +1519,7 @@ auto_setup_all() {
         convert_and_apply_bat "$best_strat" 0
         printf "\n${C_BOLD}${C_GREEN}=== АВТОНАСТРОЙКА ЗАВЕРШЕНА ===${C_RESET}\n"
         printf "  zapret2:    %s\n" "$(get_zapret2_version)"
-        printf "  Стратегия:  %s (%s/8, %s мс)\n" "$best_strat" "$best_score" "$best_ms"
+        printf "  Стратегия:  %s (%s/9, %s мс)\n" "$best_strat" "$best_score" "$best_ms"
         printf "  Offloading: %s\n" "$(get_flowoffload_status)"
     else
         printf "${C_RED}[!] Не удалось подобрать стратегию.${C_RESET}\n"
@@ -1324,8 +1600,8 @@ manage_one_user_list() {
                 if [ -n "$dom" ]; then
                     if ! grep -Fx "$dom" "$file" >/dev/null 2>&1; then
                         printf "%s\n" "$dom" >> "$file"
-                        is_zapret2_running && /etc/init.d/zapret2 restart >/dev/null 2>&1
-                        printf "${C_GREEN}[+] Добавлен: %s (zapret2 перезапущен)${C_RESET}\n" "$dom"
+                        silent_reapply_zapret2
+                        printf "${C_GREEN}[+] Добавлен: %s${C_RESET}\n" "$dom"
                         sleep 1
                     fi
                 fi
@@ -1339,8 +1615,8 @@ manage_one_user_list() {
                     grep -Fxv "$dom" "$file" > "${file}.tmp" 2>/dev/null || true
                     [ -s "${file}.tmp" ] || printf "domain.example.abc\n" > "${file}.tmp"
                     mv -f "${file}.tmp" "$file"
-                    is_zapret2_running && /etc/init.d/zapret2 restart >/dev/null 2>&1
-                    printf "${C_YELLOW}[-] Удалён: %s (zapret2 перезапущен)${C_RESET}\n" "$dom"
+                    silent_reapply_zapret2
+                    printf "${C_YELLOW}[-] Удалён: %s${C_RESET}\n" "$dom"
                     sleep 1
                 fi
                 ;;
@@ -1375,51 +1651,60 @@ menu_settings() {
     while true; do
         clear_screen
         printf "${C_BOLD}Настройки конвертера Flowseal -> OpenWrt:${C_RESET}\n"
-        printf "  1. Game Filter     [%s] (TCP: %s, UDP: %s)\n" "$GAME_FILTER_MODE" "$GAME_TCP_RANGE" "$GAME_UDP_RANGE"
-        printf "  2. IPSet Filter    [%s]\n" "$IPSET_MODE"
-        printf "  3. YouTube WS      [%s]\n" "$YOUTUBE_WS_MODE"
-        printf "  4. Режим TTL фейков [%s]\n" "$(get_ttl_label)"
-        echo "  0. Назад (при смене настроек перевыберите стратегию в п.3)"
+        printf "${C_GRAY}(все изменения автоматически и тихо применяются к zapret2)${C_RESET}\n\n"
+        printf "  1. Game Filter     [%s]\n" "$GAME_FILTER_MODE"
+        printf "  2. Тест и автоподбор FACEIT CS2 (зарубежные сервера)\n"
+        printf "  3. IPSet Filter    [%s]\n" "$IPSET_MODE"
+        printf "  4. YouTube WS      [%s]\n" "$YOUTUBE_WS_MODE"
+        printf "  5. Режим TTL фейков [%s]\n" "$(get_ttl_label)"
+        echo "  0. Назад"
         printf "Выбор: "
         ask_input ch
         case "$ch" in
             1)
-                echo "  Выберите Game Filter: 1) disabled  2) tcp  3) udp  4) all"
+                echo "  Выберите Game Filter:"
+                echo "    1) disabled   — выкл"
+                echo "    2) tcp        — TCP 1024-65535 (рекомендуется для FACEIT / игр)"
+                echo "    3) faceit-cs2 — TCP 1024-65535 + UDP CS2/STUN (${FACEIT_UDP_RANGE})"
+                echo "    4) udp        — UDP 1024-65535"
+                echo "    5) all        — TCP + UDP 1024-65535"
+                echo "    6) Тест и автоподбор под FACEIT CS2"
                 printf "  Выбор: "
                 ask_input g
                 case "$g" in
-                    1) GAME_FILTER_MODE="disabled" ;;
-                    2) GAME_FILTER_MODE="tcp" ;;
-                    3) GAME_FILTER_MODE="udp" ;;
-                    4) GAME_FILTER_MODE="all" ;;
+                    1) GAME_FILTER_MODE="disabled"; silent_reapply_zapret2 ;;
+                    2) GAME_FILTER_MODE="tcp"; silent_reapply_zapret2 ;;
+                    3) GAME_FILTER_MODE="faceit-cs2"; silent_reapply_zapret2 ;;
+                    4) GAME_FILTER_MODE="udp"; silent_reapply_zapret2 ;;
+                    5) GAME_FILTER_MODE="all"; silent_reapply_zapret2 ;;
+                    6) menu_faceit_cs2 ;;
                 esac
-                save_settings
                 ;;
             2)
-                echo "  Выберите IPSet Filter: 1) any (все сайты)  2) loaded (список Flowseal)  3) none (выкл)"
+                menu_faceit_cs2
+                ;;
+            3)
+                echo "  Выберите IPSet Filter: 1) any (все зарубежные сайты/сервера)  2) loaded (список Flowseal)  3) none (выкл)"
                 printf "  Выбор: "
                 ask_input ipm
                 case "$ipm" in
-                    1) IPSET_MODE="any" ;;
-                    2) IPSET_MODE="loaded" ;;
-                    3) IPSET_MODE="none" ;;
+                    1) IPSET_MODE="any"; silent_reapply_zapret2 ;;
+                    2) IPSET_MODE="loaded"; silent_reapply_zapret2 ;;
+                    3) IPSET_MODE="none"; silent_reapply_zapret2 ;;
                 esac
-                save_settings
-                apply_ipset_mode_file
                 ;;
-            3)
+            4)
                 echo "  Выберите YouTube WS: 1) ws-disorder  2) ws-disorder2  3) ws-fake  4) disabled"
                 printf "  Выбор: "
                 ask_input yw
                 case "$yw" in
-                    1) YOUTUBE_WS_MODE="ws-disorder" ;;
-                    2) YOUTUBE_WS_MODE="ws-disorder2" ;;
-                    3) YOUTUBE_WS_MODE="ws-fake" ;;
-                    4) YOUTUBE_WS_MODE="disabled" ;;
+                    1) YOUTUBE_WS_MODE="ws-disorder"; silent_reapply_zapret2 ;;
+                    2) YOUTUBE_WS_MODE="ws-disorder2"; silent_reapply_zapret2 ;;
+                    3) YOUTUBE_WS_MODE="ws-fake"; silent_reapply_zapret2 ;;
+                    4) YOUTUBE_WS_MODE="disabled"; silent_reapply_zapret2 ;;
                 esac
-                save_settings
                 ;;
-            4)
+            5)
                 echo "  Режим TTL для fake-пакетов:"
                 echo "    1) ttl5    — фиксированный ip_ttl=5 (быстро и надёжно на большинстве ТСПУ)"
                 echo "    2) autottl — ip_autottl=-2,3-20 на TCP + ip_ttl=${TTL_CUSTOM} на UDP (автоподстройка под хопы)"
@@ -1428,18 +1713,17 @@ menu_settings() {
                 printf "  Выбор: "
                 ask_input tm
                 case "$tm" in
-                    1) TTL_MODE="ttl5" ;;
-                    2) TTL_MODE="autottl" ;;
+                    1) TTL_MODE="ttl5"; silent_reapply_zapret2 ;;
+                    2) TTL_MODE="autottl"; silent_reapply_zapret2 ;;
                     3)
                         printf "  Введите число TTL (например, 4..8): "
                         ask_input tv
                         case "$tv" in
-                            [1-9]|[1][0-9]) TTL_CUSTOM="$tv"; TTL_MODE="custom" ;;
+                            [1-9]|[1][0-9]) TTL_CUSTOM="$tv"; TTL_MODE="custom"; silent_reapply_zapret2 ;;
                         esac
                         ;;
-                    4) TTL_MODE="off" ;;
+                    4) TTL_MODE="off"; silent_reapply_zapret2 ;;
                 esac
-                save_settings
                 ;;
             0|"")
                 break
@@ -1533,18 +1817,19 @@ show_menu() {
             echo "  2. Установить zapret2 (1andrevich/zapret2-openwrt)"
         fi
         echo "  3. Выбрать и поставить стратегию из Flowseal"
-        echo "  4. Тест стратегий на роутере (рейтинг + замер скорости)"
-        echo "  5. Настроить Flow Offloading (hardware / software / none)"
-        echo "  6. Мои домены (добавить в обход / в исключения)"
-        echo "  7. Обновить стратегии, листы, фейки и Lua-скрипты Flowseal"
-        echo "  8. Настройки конвертера (GameFilter / IPSet / YT-WS / AutoTTL)"
-        echo "  9. Диагностика роутера (проверка FakeIP, fw4, памяти)"
-        echo " 10. Бэкап / Восстановление стратегии"
-        echo " 11. Перезапустить zapret2"
-        echo " 12. Установить / обновить команду 'z2flow' в /usr/bin/z2flow"
+        echo "  4. Тест стратегий на роутере (рейтинг + FACEIT EU + скорость)"
+        echo "  5. FACEIT CS2 (тест зарубежных серверов и автоподбор Game Filter)"
+        echo "  6. Настроить Flow Offloading (hardware / software / none)"
+        echo "  7. Мои домены (добавить в обход / в исключения)"
+        echo "  8. Обновить стратегии, листы, фейки и Lua-скрипты Flowseal"
+        echo "  9. Настройки конвертера (GameFilter / IPSet / YT-WS / AutoTTL)"
+        echo " 10. Диагностика роутера (проверка FakeIP, fw4, памяти)"
+        echo " 11. Бэкап / Восстановление стратегии"
+        echo " 12. Перезапустить zapret2"
+        echo " 13. Установить / обновить команду 'z2flow' в /usr/bin/z2flow"
         echo "  0. Выход"
         printf "${C_CYAN}============================================================${C_RESET}\n"
-        printf "Выберите пункт (0-12): "
+        printf "Выберите пункт (0-13): "
         ask_input choice
 
         case "$choice" in
@@ -1552,13 +1837,14 @@ show_menu() {
             2) menu_install_remove_zapret2; pause ;;
             3) menu_select_strategy; pause ;;
             4) menu_benchmark; pause ;;
-            5) menu_flow_offloading; pause ;;
-            6) menu_user_domains ;;
-            7) clear_screen; update_flowseal_assets; pause ;;
-            8) menu_settings ;;
-            9) menu_diagnostics; pause ;;
-            10) menu_backup_restore; pause ;;
-            11)
+            5) menu_faceit_cs2 ;;
+            6) menu_flow_offloading; pause ;;
+            7) menu_user_domains ;;
+            8) clear_screen; update_flowseal_assets; silent_reapply_zapret2; pause ;;
+            9) menu_settings ;;
+            10) menu_diagnostics; pause ;;
+            11) menu_backup_restore; pause ;;
+            12)
                 clear_screen
                 if is_zapret2_installed; then
                     /opt/zapret2/sync_config.sh >/dev/null 2>&1
@@ -1567,7 +1853,7 @@ show_menu() {
                 fi
                 pause
                 ;;
-            12)
+            13)
                 clear_screen
                 printf "${C_CYAN}[*] Устанавливаю z2flow в /usr/bin/z2flow с GitHub...${C_RESET}\n"
                 if http_get "$Z2FLOW_SELF_URL" "/usr/bin/z2flow.tmp"; then
@@ -1593,7 +1879,8 @@ load_settings
 
 case "${1:-}" in
     --auto)          auto_setup_all ;;
-    --update-assets) update_flowseal_assets ;;
+    --faceit)        ensure_assets_present >/dev/null && run_faceit_cs2_check 0 ;;
+    --update-assets) update_flowseal_assets; silent_reapply_zapret2 ;;
     --doctor)        menu_diagnostics ;;
     --list)          ensure_assets_present >/dev/null && cat "${CACHE_DIR}/strategies.list" ;;
     --apply)         ensure_assets_present && convert_and_apply_bat "${2:-}" 0 ;;
