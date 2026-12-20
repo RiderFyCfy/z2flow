@@ -1,13 +1,18 @@
 #!/bin/sh
-# z2flow - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Converter
-# Works on OpenWrt BusyBox ash (apk & opkg), no Python/jq required.
+# z2flow v2.0 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Converter
+# Works on OpenWrt BusyBox ash (apk & opkg), zero GitHub API rate-limit issues, no Python/jq required.
 
 set -u
+
+Z2FLOW_VERSION="2.0"
+Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 
 FLOWSEAL_REPO="Flowseal/zapret-discord-youtube"
 FLOWSEAL_BRANCH="main"
 FLOWSEAL_RAW="https://raw.githubusercontent.com/${FLOWSEAL_REPO}/${FLOWSEAL_BRANCH}"
-FLOWSEAL_API="https://api.github.com/repos/${FLOWSEAL_REPO}/contents"
+FLOWSEAL_TARBALL="https://codeload.github.com/${FLOWSEAL_REPO}/tar.gz/refs/heads/${FLOWSEAL_BRANCH}"
+
+ZAPRET2_LATEST_URL="https://github.com/1andrevich/zapret2-openwrt/releases/latest"
 ZAPRET2_API="https://api.github.com/repos/1andrevich/zapret2-openwrt/releases/latest"
 
 Z2_DIR="/opt/zapret2"
@@ -19,9 +24,9 @@ Z2_UCI="/etc/config/zapret2"
 STATE_DIR="/etc/z2flow"
 STATE_CFG="${STATE_DIR}/settings.conf"
 CACHE_DIR="/tmp/z2flow_cache"
+STRAT_CACHE_FLASH="${STATE_DIR}/strategies"
+STRAT_CACHE_RAM="${CACHE_DIR}/strategies"
 BACKUP_DIR="/root/z2flow_backups"
-
-Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 
 # Colors
 C_RESET="\033[0m"
@@ -33,38 +38,14 @@ C_CYAN="\033[36m"
 C_GRAY="\033[90m"
 
 # Default converter settings
-GAME_FILTER_MODE="tcp"       # disabled | tcp | udp | all
+GAME_FILTER_MODE="tcp"        # disabled | tcp | udp | all
 GAME_TCP_RANGE="1024-65535"
 GAME_UDP_RANGE="1024-65535"
-IPSET_MODE="any"             # any | loaded | none
+IPSET_MODE="any"              # any | loaded | none
 YOUTUBE_WS_MODE="ws-disorder" # disabled | ws-disorder | ws-disorder2 | ws-fake
-AUTO_TTL5="1"                # 1 = add ip_ttl=5 to fake without ttl, 0 = raw Flowseal
+TTL_MODE="ttl5"               # ttl5 | autottl | custom | off
+TTL_CUSTOM="5"
 ACTIVE_STRATEGY=""
-
-init_dirs() {
-    mkdir -p "$STATE_DIR" "$CACHE_DIR" "$BACKUP_DIR"
-    [ -d "$Z2_DIR" ] && mkdir -p "$Z2_LUA" "$Z2_FAKE" "$Z2_LISTS"
-}
-
-load_settings() {
-    if [ -f "$STATE_CFG" ]; then
-        # shellcheck disable=SC1090
-        . "$STATE_CFG"
-    fi
-}
-
-save_settings() {
-    mkdir -p "$STATE_DIR"
-    cat > "$STATE_CFG" <<EOF
-GAME_FILTER_MODE='${GAME_FILTER_MODE}'
-GAME_TCP_RANGE='${GAME_TCP_RANGE}'
-GAME_UDP_RANGE='${GAME_UDP_RANGE}'
-IPSET_MODE='${IPSET_MODE}'
-YOUTUBE_WS_MODE='${YOUTUBE_WS_MODE}'
-AUTO_TTL5='${AUTO_TTL5}'
-ACTIVE_STRATEGY='${ACTIVE_STRATEGY}'
-EOF
-}
 
 clear_screen() {
     printf "\033[2J\033[H"
@@ -72,7 +53,7 @@ clear_screen() {
 
 ask_input() {
     # Reads from /dev/tty so interactive menu works even via `wget -qO- ... | sh`
-    # Also strips CR (\r) and surrounding whitespace so 'n' / 'y' always match cleanly
+    # Strips CR (\r) and surrounding whitespace so 'n' / 'y' always match cleanly
     local _val=""
     if [ -r /dev/tty ]; then
         IFS= read -r _val </dev/tty || true
@@ -86,6 +67,67 @@ ask_input() {
 pause() {
     printf "\n${C_GRAY}Нажмите Enter для продолжения...${C_RESET}"
     ask_input _dummy
+}
+
+overlay_free_kb() {
+    local kb
+    kb=$(df -k /overlay 2>/dev/null | awk 'NR==2 {print $4}')
+    [ -n "$kb" ] && echo "$kb" || echo "99999"
+}
+
+is_low_flash() {
+    # Less than 3 MB free on /overlay
+    [ "$(overlay_free_kb)" -lt 3072 ] 2>/dev/null
+}
+
+strat_dir() {
+    if is_low_flash; then
+        mkdir -p "$STRAT_CACHE_RAM"
+        echo "$STRAT_CACHE_RAM"
+    else
+        mkdir -p "$STRAT_CACHE_FLASH"
+        echo "$STRAT_CACHE_FLASH"
+    fi
+}
+
+ipset_loaded_path() {
+    if is_low_flash; then
+        echo "${CACHE_DIR}/ipset-all.loaded.txt"
+    else
+        echo "${Z2_LISTS}/ipset-all.loaded.txt"
+    fi
+}
+
+init_dirs() {
+    mkdir -p "$STATE_DIR" "$CACHE_DIR"
+    is_low_flash || mkdir -p "$BACKUP_DIR"
+    [ -d "$Z2_DIR" ] && mkdir -p "$Z2_LUA" "$Z2_FAKE" "$Z2_LISTS"
+}
+
+load_settings() {
+    AUTO_TTL5=""
+    if [ -f "$STATE_CFG" ]; then
+        # shellcheck disable=SC1090
+        . "$STATE_CFG"
+    fi
+    # Migrate legacy AUTO_TTL5 setting if TTL_MODE wasn't saved yet
+    if [ -n "${AUTO_TTL5:-}" ] && ! grep -q '^TTL_MODE=' "$STATE_CFG" 2>/dev/null; then
+        if [ "$AUTO_TTL5" = "1" ]; then TTL_MODE="ttl5"; else TTL_MODE="off"; fi
+    fi
+}
+
+save_settings() {
+    mkdir -p "$STATE_DIR"
+    cat > "$STATE_CFG" <<EOF
+GAME_FILTER_MODE='${GAME_FILTER_MODE}'
+GAME_TCP_RANGE='${GAME_TCP_RANGE}'
+GAME_UDP_RANGE='${GAME_UDP_RANGE}'
+IPSET_MODE='${IPSET_MODE}'
+YOUTUBE_WS_MODE='${YOUTUBE_WS_MODE}'
+TTL_MODE='${TTL_MODE}'
+TTL_CUSTOM='${TTL_CUSTOM}'
+ACTIVE_STRATEGY='${ACTIVE_STRATEGY}'
+EOF
 }
 
 pkg_mgr() {
@@ -103,9 +145,7 @@ get_arch() {
     if [ -f /etc/openwrt_release ]; then
         arch=$(sed -n "s/^DISTRIB_ARCH=['\"]\([^'\"]*\)['\"].*/\1/p" /etc/openwrt_release | head -n 1)
     fi
-    if [ -z "$arch" ]; then
-        arch=$(uname -m)
-    fi
+    [ -z "$arch" ] && arch=$(uname -m)
     echo "$arch"
 }
 
@@ -149,19 +189,136 @@ get_flowoffload_status() {
     echo "zapret2=${zf}, fw4=${fw_sw}/${fw_hw}"
 }
 
+get_ttl_label() {
+    case "$TTL_MODE" in
+        autottl) echo "autottl(-2,3-20)" ;;
+        ttl5)    echo "ip_ttl=5" ;;
+        custom)  echo "ip_ttl=${TTL_CUSTOM}" ;;
+        off)     echo "off (чистый Flowseal)" ;;
+        *)       echo "$TTL_MODE" ;;
+    esac
+}
+
 http_get() {
-    # $1 = url, $2 = output_file
     local url="$1" out="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 10 --max-time 60 -H "User-Agent: z2flow-openwrt" -o "$out" "$url"
+        curl -fsSL --connect-timeout 10 --max-time 90 -H "User-Agent: z2flow-openwrt" -o "$out" "$url"
     else
-        wget -q -T 30 -O "$out" "$url"
+        wget -q -T 45 -O "$out" "$url"
     fi
 }
 
 url_encode_name() {
-    # Encode spaces and parentheses for raw.githubusercontent.com
     printf "%s" "$1" | sed -e 's/ /%20/g' -e 's/(/%28/g' -e 's/)/%29/g'
+}
+
+get_latest_zapret2_tag() {
+    # Method 1: HTTP redirect from releases/latest (0 GitHub API rate-limit usage!)
+    local eff_url tag=""
+    if command -v curl >/dev/null 2>&1; then
+        eff_url=$(curl -fsSLI --connect-timeout 8 --max-time 15 -o /dev/null -w '%{url_effective}' "$ZAPRET2_LATEST_URL" 2>/dev/null || true)
+        tag=$(printf "%s" "$eff_url" | sed -n 's|.*/releases/tag/\([^/?#]*\).*|\1|p' | head -n 1)
+    fi
+    # Method 2: Fallback to GitHub API
+    if [ -z "$tag" ]; then
+        local tag_json="${CACHE_DIR}/z2_release.json"
+        if http_get "$ZAPRET2_API" "$tag_json" 2>/dev/null; then
+            tag=$(tr ',' '\n' < "$tag_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+        fi
+    fi
+    echo "$tag"
+}
+
+# ==============================================================================
+# CONFLICT & HEALTH DIAGNOSTICS (FakeIP, fw4 offload, flash space, rivals)
+# ==============================================================================
+check_fakeip_conflict() {
+    # Returns 0 (true) if youtube.com or discord.com resolves to 198.18.0.0/15 FakeIP
+    local out
+    out=$(nslookup www.youtube.com 127.0.0.1 2>/dev/null; nslookup discord.com 127.0.0.1 2>/dev/null)
+    printf "%s" "$out" | grep -qE '198\.1[89]\.'
+}
+
+print_quick_warnings() {
+    local fw_sw fw_hw
+    fw_sw=$(uci -q get firewall.@defaults[0].flow_offloading 2>/dev/null || echo "0")
+    fw_hw=$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null || echo "0")
+    if [ "$fw_sw" = "1" ] || [ "$fw_hw" = "1" ]; then
+        printf "  ${C_YELLOW}[!] ВНИМАНИЕ: В fw4 включён глобальный Flow Offloading — он мешает zapret2! (исправьте в п.5)${C_RESET}\n"
+    fi
+    if check_fakeip_conflict; then
+        printf "  ${C_YELLOW}[!] ВНИМАНИЕ: YouTube/Discord резолвятся в FakeIP (198.18.x.x)! Трафик перехватывает VPN/TProxy.${C_RESET}\n"
+    fi
+    if is_low_flash; then
+        printf "  ${C_YELLOW}[!] Мало места в /overlay (%s КБ свободно) — тяжёлый кэш перенесён в /tmp (RAM).${C_RESET}\n" "$(overlay_free_kb)"
+    fi
+}
+
+menu_diagnostics() {
+    clear_screen
+    printf "${C_BOLD}${C_CYAN}=== ДИАГНОСТИКА РОУТЕРА И СОВМЕСТИМОСТИ ===${C_RESET}\n\n"
+
+    # 1. System & Flash
+    printf "${C_BOLD}1. Система и память:${C_RESET}\n"
+    printf "   Архитектура: %s | Пакеты: %s\n" "$(get_arch)" "$(pkg_mgr)"
+    printf "   Свободно в /overlay: %s КБ | в /tmp (RAM): %s КБ\n" \
+        "$(overlay_free_kb)" "$(df -k /tmp 2>/dev/null | awk 'NR==2 {print $4}')"
+
+    # 2. zapret2 & nftables
+    printf "\n${C_BOLD}2. Служба zapret2 и nftables:${C_RESET}\n"
+    if is_zapret2_installed; then
+        printf "   Пакет: ${C_GREEN}%s${C_RESET}\n" "$(get_zapret2_version)"
+        if is_zapret2_running; then
+            printf "   Процесс nfqws2: ${C_GREEN}ЗАПУЩЕН${C_RESET}\n"
+        else
+            printf "   Процесс nfqws2: ${C_RED}НЕ ЗАПУЩЕН${C_RESET}\n"
+        fi
+        if nft list table inet zapret2 >/dev/null 2>&1; then
+            printf "   Таблица inet zapret2: ${C_GREEN}АКТИВНА${C_RESET}\n"
+            if nft list table inet zapret2 2>/dev/null | grep -q "flowtable ft"; then
+                printf "   Flowtable ft (zapret2): ${C_GREEN}АКТИВЕН${C_RESET}\n"
+            else
+                printf "   Flowtable ft (zapret2): ${C_GRAY}выключен${C_RESET}\n"
+            fi
+        else
+            printf "   Таблица inet zapret2: ${C_RED}ОТСУТСТВУЕТ${C_RESET}\n"
+        fi
+    else
+        printf "   zapret2: ${C_RED}НЕ УСТАНОВЛЕН${C_RESET}\n"
+    fi
+
+    # 3. Firewall offloading check
+    local fw_sw fw_hw
+    fw_sw=$(uci -q get firewall.@defaults[0].flow_offloading 2>/dev/null || echo "0")
+    fw_hw=$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null || echo "0")
+    printf "\n${C_BOLD}3. Проверка Flow Offloading:${C_RESET}\n"
+    if [ "$fw_sw" = "0" ] && [ "$fw_hw" = "0" ]; then
+        printf "   Глобальный fw4 offload: ${C_GREEN}Выключен (0/0) — отлично${C_RESET}\n"
+    else
+        printf "   Глобальный fw4 offload: ${C_RED}ВКЛЮЧЁН (%s/%s) — КОНФЛИКТ! Выключите в п.5${C_RESET}\n" "$fw_sw" "$fw_hw"
+    fi
+    printf "   Внутренний zapret2 FLOWOFFLOAD: ${C_CYAN}%s${C_RESET}\n" "$(uci -q get zapret2.config.FLOWOFFLOAD 2>/dev/null || echo none)"
+
+    # 4. DNS / FakeIP / Competing services
+    printf "\n${C_BOLD}4. Проверка перехвата трафика (FakeIP / VPN / Конфликты):${C_RESET}\n"
+    if check_fakeip_conflict; then
+        printf "   DNS YouTube/Discord: ${C_RED}FAKE-IP (198.18.x.x)!${C_RESET}\n"
+        printf "   ${C_YELLOW}Отключите списки YouTube/Discord в Tachyon/Podkop/Forkop/Steer/HomeProxy, иначе трафик идёт мимо zapret2.${C_RESET}\n"
+    else
+        printf "   DNS YouTube/Discord: ${C_GREEN}Реальные IP (FakeIP не мешает)${C_RESET}\n"
+    fi
+
+    local rivals=""
+    for p in nfqws tpws byedpi ciadpi sing-box tachyon-core xray mihomo; do
+        if ps | grep -v grep | grep -v nfqws2 | grep -qw "$p"; then
+            rivals="${rivals}${p} "
+        fi
+    done
+    if [ -n "$rivals" ]; then
+        printf "   Параллельные сетевые демоны: ${C_CYAN}%s${C_RESET}\n" "$rivals"
+    else
+        printf "   Параллельные сетевые демоны: нет\n"
+    fi
 }
 
 # ==============================================================================
@@ -189,38 +346,37 @@ menu_install_remove_zapret2() {
         printf "Установить последнюю версию 1andrevich/zapret2-openwrt? [y/N]: "
         ask_input yn
         case "$yn" in
-            y|Y|yes|YES) clear_screen; install_zapret2_latest ;;
+            y|Y|yes|YES|д|Д) clear_screen; install_zapret2_latest ;;
         esac
     fi
 }
 
 install_zapret2_latest() {
-    local pm arch ext tag_json tag z2_pkg luci_pkg url_base
+    local pm arch ext tag z2_pkg luci_pkg url_base
     pm=$(pkg_mgr)
     arch=$(get_arch)
     [ "$pm" = "apk" ] && ext="apk" || ext="ipk"
 
-    echo ""
-    printf "${C_CYAN}[*] Получаю последний релиз 1andrevich/zapret2-openwrt...${C_RESET}\n"
-    tag_json="${CACHE_DIR}/z2_release.json"
-    if ! http_get "$ZAPRET2_API" "$tag_json"; then
-        printf "${C_RED}[!] Не удалось обратиться к GitHub API.${C_RESET}\n"
+    if [ "$(overlay_free_kb)" -lt 1500 ] 2>/dev/null; then
+        printf "${C_RED}[!] Критически мало места в /overlay (%s КБ). Освободите минимум 1.5 МБ.${C_RESET}\n" "$(overlay_free_kb)"
         return 1
     fi
-    tag=$(tr ',' '\n' < "$tag_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+
+    printf "${C_CYAN}[*] Проверяю последний релиз 1andrevich/zapret2-openwrt...${C_RESET}\n"
+    tag=$(get_latest_zapret2_tag)
     if [ -z "$tag" ]; then
-        printf "${C_RED}[!] Не удалось определить версию релиза.${C_RESET}\n"
+        printf "${C_RED}[!] Не удалось определить версию последнего релиза с GitHub.${C_RESET}\n"
         return 1
     fi
-    printf "${C_GREEN}[+] Найдена версия: %s (архитектура: %s, формат: .%s)${C_RESET}\n" "$tag" "$arch" "$ext"
+    printf "${C_GREEN}[+] Версия: %s (архитектура: %s, формат: .%s)${C_RESET}\n" "$tag" "$arch" "$ext"
 
     z2_pkg="zapret2_${arch}.${ext}"
     luci_pkg="luci-app-zapret2.${ext}"
     url_base="https://github.com/1andrevich/zapret2-openwrt/releases/download/${tag}"
 
-    printf "${C_CYAN}[*] Скачиваю %s...${C_RESET}\n" "$z2_pkg"
+    printf "${C_CYAN}[*] Скачиваю %s в /tmp...${C_RESET}\n" "$z2_pkg"
     if ! http_get "${url_base}/${z2_pkg}" "/tmp/${z2_pkg}"; then
-        printf "${C_RED}[!] Ошибка скачивания %s (возможно, архитектура %s не поддерживается).${C_RESET}\n" "$z2_pkg" "$arch"
+        printf "${C_RED}[!] Ошибка скачивания %s (проверьте архитектуру %s).${C_RESET}\n" "$z2_pkg" "$arch"
         return 1
     fi
     printf "${C_CYAN}[*] Скачиваю %s...${C_RESET}\n" "$luci_pkg"
@@ -261,85 +417,129 @@ remove_zapret2() {
 }
 
 # ==============================================================================
-# 2. DOWNLOAD ASSETS (LISTS, LUA, FAKE BLOBS) FROM FLOWSEAL
+# 2. TARBALL BUNDLE SYNC (0 GITHUB API CALLS — FAST & RATE-LIMIT FREE!)
 # ==============================================================================
 update_flowseal_assets() {
     if ! is_zapret2_installed; then
-        printf "${C_RED}[!] Сначала установите zapret2 (пункт 1).${C_RESET}\n"
+        printf "${C_RED}[!] Сначала установите zapret2.${C_RESET}\n"
         return 1
     fi
     init_dirs
 
-    printf "${C_CYAN}[*] Скачиваю Lua-скрипты Flowseal...${C_RESET}\n"
-    local lua_json="${CACHE_DIR}/lua_contents.json" lua_files lf
-    if http_get "${FLOWSEAL_API}/lua" "$lua_json" 2>/dev/null; then
-        lua_files=$(tr ',' '\n' < "$lua_json" | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\.lua\)".*/\1/p' | sort -u)
-        for lf in $lua_files; do
-            case "$lf" in
-                zapret-*.lua|blobs.lua) continue ;;
-            esac
-            if http_get "${FLOWSEAL_RAW}/lua/${lf}" "${CACHE_DIR}/${lf}" 2>/dev/null; then
-                tr -d '\r' < "${CACHE_DIR}/${lf}" > "${Z2_LUA}/${lf}"
-                printf "  ${C_GREEN}OK${C_RESET} lua/%s\n" "$lf"
-            fi
-        done
+    local tmp_extract="/tmp/z2flow_tar_$$"
+    local sdir
+    sdir=$(strat_dir)
+    rm -rf "$tmp_extract"
+    mkdir -p "$tmp_extract"
+
+    # Exclude heavy Windows binaries (*.exe, *.dll, *.sys, *.ps1) while streaming tarball
+    cat > "${tmp_extract}/ex.txt" <<'EOF'
+*/*.exe
+*/*.dll
+*/*.sys
+*/*.ps1
+*/utils/*
+EOF
+
+    printf "${C_CYAN}[*] Скачиваю архив Flowseal одним потоком (без лимитов GitHub API)...${C_RESET}\n"
+    local ok_tar=0
+    if command -v curl >/dev/null 2>&1; then
+        if curl -fsSL --connect-timeout 10 --max-time 90 "$FLOWSEAL_TARBALL" | tar -xzf - -C "$tmp_extract" -X "${tmp_extract}/ex.txt" 2>/dev/null; then
+            ok_tar=1
+        fi
+    else
+        if wget -q -T 45 -O - "$FLOWSEAL_TARBALL" | tar -xzf - -C "$tmp_extract" -X "${tmp_extract}/ex.txt" 2>/dev/null; then
+            ok_tar=1
+        fi
     fi
 
-    # Download blobs.lua and patch search folders to our OpenWrt fake dir
-    if http_get "${FLOWSEAL_RAW}/lua/blobs.lua" "${CACHE_DIR}/blobs.lua"; then
-        tr -d '\r' < "${CACHE_DIR}/blobs.lua" | \
-            sed 's|local folders = { "", "bin/" }|local folders = { "/opt/zapret2/files/fake/flowseal/", "/opt/zapret2/files/fake/" }|' \
-            > "${Z2_LUA}/flowseal-blobs.lua"
-        printf "  ${C_GREEN}OK${C_RESET} lua/flowseal-blobs.lua\n"
-    else
-        printf "  ${C_RED}ERR${C_RESET} не удалось скачать lua/blobs.lua\n"
+    local src_root=""
+    for d in "${tmp_extract}"/zapret-discord-youtube-*; do
+        [ -d "$d" ] && src_root="$d" && break
+    done
+
+    if [ "$ok_tar" != "1" ] || [ -z "$src_root" ]; then
+        rm -rf "$tmp_extract"
+        printf "${C_RED}[!] Ошибка загрузки архива Flowseal с codeload.github.com.${C_RESET}\n"
         return 1
     fi
 
-    # Parse every .bin referenced in flowseal-blobs.lua and download missing/updated ones
-    printf "${C_CYAN}[*] Скачиваю фейковые .bin файлы Flowseal...${C_RESET}\n"
-    local bins bin count=0 fail=0
-    bins=$(sed -n 's/.*"\([^"]*\.bin\)".*/\1/p' "${Z2_LUA}/flowseal-blobs.lua" | sort -u)
-    for bin in $bins; do
-        if http_get "${FLOWSEAL_RAW}/bin/${bin}" "${Z2_FAKE}/${bin}.tmp"; then
-            mv -f "${Z2_FAKE}/${bin}.tmp" "${Z2_FAKE}/${bin}"
-            count=$((count + 1))
-        else
-            rm -f "${Z2_FAKE}/${bin}.tmp"
-            fail=$((fail + 1))
-            printf "  ${C_YELLOW}WARN${C_RESET} не удалось скачать bin/%s\n" "$bin"
-        fi
+    # 1. Copy all general*.bat strategies into local cache
+    rm -f "${sdir}"/general*.bat 2>/dev/null || true
+    local bat_count=0 bf
+    for bf in "${src_root}"/general*.bat; do
+        [ -f "$bf" ] || continue
+        cp -f "$bf" "${sdir}/$(basename "$bf")"
+        bat_count=$((bat_count + 1))
     done
-    printf "  ${C_GREEN}OK${C_RESET} загружено .bin: %d (ошибок: %d)\n" "$count" "$fail"
+    printf "  ${C_GREEN}OK${C_RESET} Стратегии .bat: %d шт.\n" "$bat_count"
 
-    # Download lists
-    printf "${C_CYAN}[*] Скачиваю списки доменов и IP из Flowseal...${C_RESET}\n"
+    # 2. Copy & patch Lua scripts
+    local lua_count=0 lf base_lf
+    for lf in "${src_root}"/lua/*.lua; do
+        [ -f "$lf" ] || continue
+        base_lf=$(basename "$lf")
+        case "$base_lf" in
+            zapret-*.lua) continue ;;
+            blobs.lua)
+                tr -d '\r' < "$lf" | \
+                    sed 's|local folders = { "", "bin/" }|local folders = { "/opt/zapret2/files/fake/flowseal/", "/opt/zapret2/files/fake/" }|' \
+                    > "${Z2_LUA}/flowseal-blobs.lua"
+                lua_count=$((lua_count + 1))
+                ;;
+            *)
+                tr -d '\r' < "$lf" > "${Z2_LUA}/${base_lf}"
+                lua_count=$((lua_count + 1))
+                ;;
+        esac
+    done
+    printf "  ${C_GREEN}OK${C_RESET} Lua-скрипты: %d шт.\n" "$lua_count"
+
+    # 3. Copy all fake .bin blobs
+    local bin_count=0 binf
+    for binf in "${src_root}"/bin/*.bin; do
+        [ -f "$binf" ] || continue
+        cp -f "$binf" "${Z2_FAKE}/$(basename "$binf")"
+        bin_count=$((bin_count + 1))
+    done
+    printf "  ${C_GREEN}OK${C_RESET} Фейковые .bin: %d шт.\n" "$bin_count"
+
+    # 4. Copy domain & IP lists
+    local lst
     for lst in list-general.txt list-google.txt list-exclude.txt ipset-exclude.txt; do
-        if http_get "${FLOWSEAL_RAW}/lists/${lst}" "${CACHE_DIR}/${lst}"; then
-            tr -d '\r' < "${CACHE_DIR}/${lst}" > "${Z2_LISTS}/${lst}"
+        if [ -f "${src_root}/lists/${lst}" ]; then
+            tr -d '\r' < "${src_root}/lists/${lst}" > "${Z2_LISTS}/${lst}"
             printf "  ${C_GREEN}OK${C_RESET} lists/%s (%s строк)\n" "$lst" "$(wc -l < "${Z2_LISTS}/${lst}")"
-        else
-            printf "  ${C_YELLOW}WARN${C_RESET} не удалось скачать lists/%s\n" "$lst"
         fi
     done
 
-    # Download full ipset-all.txt backup for 'loaded' mode
-    if http_get "${FLOWSEAL_RAW}/lists/ipset-all.txt" "${CACHE_DIR}/ipset-all.txt"; then
-        tr -d '\r' < "${CACHE_DIR}/ipset-all.txt" > "${Z2_LISTS}/ipset-all.loaded.txt"
-        printf "  ${C_GREEN}OK${C_RESET} lists/ipset-all.txt (%s строк)\n" "$(wc -l < "${Z2_LISTS}/ipset-all.loaded.txt")"
+    local loaded_ipset
+    loaded_ipset=$(ipset_loaded_path)
+    if [ -f "${src_root}/lists/ipset-all.txt" ]; then
+        tr -d '\r' < "${src_root}/lists/ipset-all.txt" > "$loaded_ipset"
     fi
 
-    # Ensure user lists exist (nfqws2 fails if a referenced file is missing)
-    [ -f "${Z2_LISTS}/list-general-user.txt" ] || printf "# user domains\n" > "${Z2_LISTS}/list-general-user.txt"
-    [ -f "${Z2_LISTS}/list-exclude-user.txt" ] || printf "# user exclude domains\n" > "${Z2_LISTS}/list-exclude-user.txt"
-    [ -f "${Z2_LISTS}/ipset-exclude-user.txt" ] || printf "203.0.113.113/32\n" > "${Z2_LISTS}/ipset-exclude-user.txt"
+    rm -rf "$tmp_extract"
 
+    # Preserve user lists (create only if absent!)
+    ensure_user_lists
+    build_sorted_strategy_list
     apply_ipset_mode_file
-    printf "${C_GREEN}[OK] Все листы, фейки и Lua-скрипты обновлены!${C_RESET}\n"
+
+    printf "${C_GREEN}[OK] Все стратегии, листы, фейки и Lua-скрипты синхронизированы!${C_RESET}\n"
+}
+
+ensure_user_lists() {
+    mkdir -p "$Z2_LISTS"
+    [ -f "${Z2_LISTS}/list-general-user.txt" ] || printf "domain.example.abc\n" > "${Z2_LISTS}/list-general-user.txt"
+    [ -f "${Z2_LISTS}/list-exclude-user.txt" ] || printf "domain.example.abc\n" > "${Z2_LISTS}/list-exclude-user.txt"
+    [ -f "${Z2_LISTS}/ipset-exclude-user.txt" ] || printf "203.0.113.113/32\n" > "${Z2_LISTS}/ipset-exclude-user.txt"
 }
 
 apply_ipset_mode_file() {
     mkdir -p "$Z2_LISTS"
+    local loaded_ipset
+    loaded_ipset=$(ipset_loaded_path)
     case "$IPSET_MODE" in
         any)
             : > "${Z2_LISTS}/ipset-all.txt"
@@ -348,8 +548,8 @@ apply_ipset_mode_file() {
             printf "203.0.113.113/32\n" > "${Z2_LISTS}/ipset-all.txt"
             ;;
         loaded)
-            if [ -s "${Z2_LISTS}/ipset-all.loaded.txt" ]; then
-                cp -f "${Z2_LISTS}/ipset-all.loaded.txt" "${Z2_LISTS}/ipset-all.txt"
+            if [ -s "$loaded_ipset" ]; then
+                cp -f "$loaded_ipset" "${Z2_LISTS}/ipset-all.txt"
             else
                 : > "${Z2_LISTS}/ipset-all.txt"
             fi
@@ -357,151 +557,142 @@ apply_ipset_mode_file() {
     esac
 }
 
-ensure_assets_present() {
-    if [ ! -f "${Z2_LUA}/flowseal-blobs.lua" ] || [ ! -f "${Z2_LISTS}/list-general.txt" ] || [ ! -f "${Z2_FAKE}/ACTIVE_DISCORD_UDP.bin" ]; then
-        printf "${C_YELLOW}[*] Файлы Flowseal ещё не загружены, скачиваю автоматически...${C_RESET}\n"
-        update_flowseal_assets
-    fi
-}
+build_sorted_strategy_list() {
+    local sdir list_file="${CACHE_DIR}/strategies.list"
+    sdir=$(strat_dir)
+    mkdir -p "$CACHE_DIR"
 
-# ==============================================================================
-# 3. FETCH STRATEGY LIST & CONVERT .BAT -> OPENWRT ZAPRET2
-# ==============================================================================
-fetch_strategy_list() {
-    local list_file="${CACHE_DIR}/strategies.list"
-    local json_file="${CACHE_DIR}/repo_contents.json"
-    if ! http_get "$FLOWSEAL_API" "$json_file"; then
-        if [ -s "$list_file" ]; then
-            printf "${C_YELLOW}[!] GitHub API недоступен, использую кэш стратегий.${C_RESET}\n"
-            return 0
-        fi
-        printf "${C_RED}[!] Не удалось получить список стратегий с GitHub.${C_RESET}\n"
-        return 1
-    fi
-    # Extract all general*.bat names from compact JSON and apply natural human sort
-    # Order: general.bat -> ALT, ALT2..ALT14 -> EXP -> FAKE TLS AUTO, ALT, ALT2.. -> SIMPLE FAKE, ALT, ALT2..
-    tr ',' '\n' < "$json_file" | \
-        sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\(general[^"]*\.bat\)".*/\1/p' | \
-        sort -u | \
-        awk '
-        {
-            name = $0
-            key = name
-            sub(/\.bat$/, "", key)
-            if (key == "general") {
-                printf "0000|%s\n", name
-                next
-            }
-            sub(/^general \(/, "", key)
-            sub(/\)$/, "", key)
-            # Base name without ALT sorts before ALT, ALT before ALT2..ALT14
-            if (key ~ /^ALT$/) {
-                printf "0100_0001|%s\n", name
-            } else if (key ~ /^ALT[0-9]+$/) {
-                n = key; sub(/^ALT/, "", n)
-                printf "0100_%04d|%s\n", n + 0, name
-            } else if (key == "EXP") {
-                printf "0200_0000|%s\n", name
-            } else if (key ~ / ALT[0-9]+$/) {
-                base = key; sub(/ ALT[0-9]+$/, "", base)
-                n = key; sub(/^.* ALT/, "", n)
-                printf "0300_%s_%04d|%s\n", base, n + 0, name
-            } else if (key ~ / ALT$/) {
-                base = key; sub(/ ALT$/, "", base)
-                printf "0300_%s_0001|%s\n", base, name
-            } else {
-                printf "0300_%s_0000|%s\n", key, name
-            }
+    ls -1 "$sdir" 2>/dev/null | grep '^general.*\.bat$' | awk '
+    {
+        name = $0
+        key = name
+        sub(/\.bat$/, "", key)
+        if (key == "general") {
+            printf "0000|%s\n", name
+            next
         }
-        ' | sort | cut -d'|' -f2 > "$list_file"
-    if [ ! -s "$list_file" ]; then
-        printf "${C_RED}[!] Список .bat стратегий пуст.${C_RESET}\n"
-        return 1
-    fi
-    return 0
+        sub(/^general \(/, "", key)
+        sub(/\)$/, "", key)
+        if (key ~ /^ALT$/) {
+            printf "0100_0001|%s\n", name
+        } else if (key ~ /^ALT[0-9]+$/) {
+            n = key; sub(/^ALT/, "", n)
+            printf "0100_%04d|%s\n", n + 0, name
+        } else if (key == "EXP") {
+            printf "0200_0000|%s\n", name
+        } else if (key ~ / ALT[0-9]+$/) {
+            base = key; sub(/ ALT[0-9]+$/, "", base)
+            n = key; sub(/^.* ALT/, "", n)
+            printf "0300_%s_%04d|%s\n", base, n + 0, name
+        } else if (key ~ / ALT$/) {
+            base = key; sub(/ ALT$/, "", base)
+            printf "0300_%s_0001|%s\n", base, name
+        } else {
+            printf "0300_%s_0000|%s\n", key, name
+        }
+    }
+    ' | sort | cut -d'|' -f2 > "$list_file"
+    [ -s "$list_file" ]
 }
 
+ensure_assets_present() {
+    local sdir
+    sdir=$(strat_dir)
+    if [ ! -f "${Z2_LUA}/flowseal-blobs.lua" ] || \
+       [ ! -f "${Z2_LUA}/wssize-retry.lua" ] || \
+       [ ! -f "${Z2_LISTS}/list-general.txt" ] || \
+       [ ! -f "${Z2_FAKE}/ACTIVE_DISCORD_UDP.bin" ] || \
+       ! ls "${sdir}"/general*.bat >/dev/null 2>&1
+    then
+        printf "${C_YELLOW}[*] Файлы и стратегии Flowseal ещё не синхронизированы — загружаю...${C_RESET}\n"
+        update_flowseal_assets || return 1
+    fi
+    ensure_user_lists
+    build_sorted_strategy_list
+}
+
+# ==============================================================================
+# 3. CONVERT .BAT -> OPENWRT ZAPRET2 & APPLY
+# ==============================================================================
 convert_and_apply_bat() {
-    # $1 = strategy filename (e.g. "general (SIMPLE FAKE ALT2).bat")
-    # $2 = quiet (1 to suppress verbose output during benchmark)
     local strat_name="$1"
     local quiet="${2:-0}"
-    local enc_name bat_file out_opt
-    enc_name=$(url_encode_name "$strat_name")
-    bat_file="${CACHE_DIR}/${strat_name}.bat"
+    local sdir bat_file out_opt
+    sdir=$(strat_dir)
+    bat_file="${sdir}/${strat_name}"
     out_opt="${CACHE_DIR}/converted_opt.txt"
 
     if [ ! -s "$bat_file" ]; then
+        local enc_name
+        enc_name=$(url_encode_name "$strat_name")
         if ! http_get "${FLOWSEAL_RAW}/${enc_name}" "$bat_file"; then
-            [ "$quiet" = "0" ] && printf "${C_RED}[!] Не удалось скачать %s${C_RESET}\n" "$strat_name"
+            [ "$quiet" = "0" ] && printf "${C_RED}[!] Не удалось найти или скачать %s${C_RESET}\n" "$strat_name"
             return 1
         fi
     fi
 
+    ensure_user_lists
     apply_ipset_mode_file
 
     # Resolve GameFilter ports
     local gf_tcp="12" gf_udp="12" ports_tcp ports_udp
     case "$GAME_FILTER_MODE" in
         all)
-            gf_tcp="$GAME_TCP_RANGE"
-            gf_udp="$GAME_UDP_RANGE"
+            gf_tcp="$GAME_TCP_RANGE"; gf_udp="$GAME_UDP_RANGE"
             ports_tcp="80,443,${GAME_TCP_RANGE}"
             ports_udp="443,${GAME_UDP_RANGE}"
             ;;
         tcp)
-            gf_tcp="$GAME_TCP_RANGE"
-            gf_udp="12"
+            gf_tcp="$GAME_TCP_RANGE"; gf_udp="12"
             ports_tcp="80,443,${GAME_TCP_RANGE}"
             ports_udp="443,19294-19344,50000-50100"
             ;;
         udp)
-            gf_tcp="12"
-            gf_udp="$GAME_UDP_RANGE"
+            gf_tcp="12"; gf_udp="$GAME_UDP_RANGE"
             ports_tcp="80,443,2053,2083,2087,2096,8443"
             ports_udp="443,${GAME_UDP_RANGE}"
             ;;
         *)
-            gf_tcp="12"
-            gf_udp="12"
+            gf_tcp="12"; gf_udp="12"
             ports_tcp="80,443,2053,2083,2087,2096,8443"
             ports_udp="443,19294-19344,50000-50100"
             ;;
     esac
 
-    # Resolve YouTube WS options & profile
-    local yws_opts="" yws_profile=""
+    # Resolve YouTube WS options & profile (compatible with latest Flowseal main wssize-retry.lua)
+    local yws_opts="" yws_profile="" yws_fixer="--lua-desync=wssize_fixer:wsize=1:scale=1"
+    if ! grep -q "wssize_fixer" "${Z2_LUA}/wssize-retry.lua" 2>/dev/null && [ -f "${Z2_LUA}/wssize-compensate.lua" ]; then
+        yws_opts="--lua-init=@${Z2_LUA}/wssize-compensate.lua
+"
+        yws_fixer="--in-range=-s1
+--lua-desync=wssize_compensate
+--in-range=x
+--lua-desync=wssize:wsize=1:scale=1"
+    fi
+
     case "$YOUTUBE_WS_MODE" in
         ws-disorder)
             yws_opts="--ipcache-hostname=1
---lua-init=@${Z2_LUA}/wssize-compensate.lua
---lua-init=@${Z2_LUA}/wssize-retry.lua"
+${yws_opts}--lua-init=@${Z2_LUA}/wssize-retry.lua"
             yws_profile="--name=GooglevideoWS
 --filter-tcp=443
 --hostlist-domains=googlevideo.com
 --payload=all
---in-range=-s1
 --lua-desync=wssize_first_retry
---lua-desync=wssize_compensate
---in-range=x
---lua-desync=wssize:wsize=1:scale=1
+${yws_fixer}
 --payload=tls_client_hello
 --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero
 --new"
             ;;
         ws-disorder2)
             yws_opts="--ipcache-hostname=1
---lua-init=@${Z2_LUA}/wssize-compensate.lua
---lua-init=@${Z2_LUA}/wssize-retry.lua"
+${yws_opts}--lua-init=@${Z2_LUA}/wssize-retry.lua"
             yws_profile="--name=GooglevideoWS
 --filter-tcp=443
 --hostlist-domains=googlevideo.com
 --payload=all
---in-range=-s1
 --lua-desync=wssize_first_retry
---lua-desync=wssize_compensate
---in-range=x
---lua-desync=wssize:wsize=1:scale=1
+${yws_fixer}
 --payload=tls_client_hello
 --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero
 --new"
@@ -509,28 +700,28 @@ convert_and_apply_bat() {
         ws-fake)
             yws_opts="--ipcache-hostname=1
 --blob=gz:0x00000000
---lua-init=@${Z2_LUA}/wssize-compensate.lua
---lua-init=@${Z2_LUA}/wssize-retry.lua"
+${yws_opts}--lua-init=@${Z2_LUA}/wssize-retry.lua"
             yws_profile="--name=GooglevideoWS
 --filter-tcp=443
 --hostlist-domains=googlevideo.com
 --payload=all
---in-range=-s1
 --lua-desync=wssize_first_retry
---lua-desync=wssize_compensate
---in-range=x
---lua-desync=wssize:wsize=1:scale=1
+${yws_fixer}
 --payload=tls_client_hello
 --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5
 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero
 --new"
+            ;;
+        *)
+            yws_opts=""
+            yws_profile=""
             ;;
     esac
 
     local safe_comment
     safe_comment=$(printf "Flowseal_%s" "$strat_name" | sed -e 's/\.bat$//' -e 's/[^A-Za-z0-9_.-]/_/g')
 
-    # Convert .bat -> nfqws2 options using awk (POSIX/BusyBox compatible)
+    # Convert .bat -> nfqws2 options with smart proto-aware TTL / AutoTTL injection
     awk \
         -v comment="$safe_comment" \
         -v z2_lists="${Z2_LISTS}/" \
@@ -541,50 +732,54 @@ convert_and_apply_bat() {
         -v ipset_mode="$IPSET_MODE" \
         -v yws_opts="$yws_opts" \
         -v yws_profile="$yws_profile" \
-        -v auto_ttl5="$AUTO_TTL5" \
+        -v ttl_mode="$TTL_MODE" \
+        -v ttl_custom="$TTL_CUSTOM" \
     '
     BEGIN {
         started = 0
+        proto = "tcp"
         print "--comment=" comment
         if (yws_opts != "") print yws_opts
     }
     {
         gsub(/\r/, "")
         if (!started) {
-            if ($0 ~ /winws2\.exe/) {
-                started = 1
-            }
+            if ($0 ~ /winws2\.exe/) started = 1
             next
         }
-        # Trim leading/trailing spaces and trailing ^
         sub(/^[ \t]+/, "")
         sub(/[ \t]*\^[ \t]*$/, "")
         sub(/[ \t]+$/, "")
         if ($0 == "") next
 
-        # Expand %YoutubeWSProfile%
         if ($0 == "%YoutubeWSProfile%") {
             if (yws_profile != "") print yws_profile
+            proto = "tcp"
             next
         }
 
-        # Replace Windows env vars
         gsub(/%LISTS%/, z2_lists)
         gsub(/%BIN%/, z2_fake)
         gsub(/%LUA%/, z2_lua)
         gsub(/%GameFilterTCP%/, gf_tcp)
         gsub(/%GameFilterUDP%/, gf_udp)
 
-        # Skip already-loaded zapret2 core lua scripts
         if ($0 ~ /zapret-lib\.lua/ || $0 ~ /zapret-antidpi\.lua/ || $0 ~ /zapret-auto\.lua/) next
 
-        # Redirect blobs.lua to patched flowseal-blobs.lua
         if ($0 ~ /blobs\.lua/) {
             print "--lua-init=@" z2_lua "flowseal-blobs.lua"
             next
         }
 
-        # Normalize --name="Foo Bar" -> --name=Foo_Bar
+        if ($0 ~ /^--new$/) {
+            proto = "tcp"
+            print "--new"
+            next
+        }
+
+        if ($0 ~ /^--filter-udp=/ || $0 ~ /^--filter-l7=.*(quic|discord|stun|wireguard|dht)/ || $0 ~ /^--payload=.*(quic|discord|stun)/) proto = "udp"
+        if ($0 ~ /^--filter-tcp=/ || $0 ~ /^--filter-l7=.*(tls|http)/ || $0 ~ /^--payload=.*(tls_client_hello|http_req)/) proto = "tcp"
+
         if ($0 ~ /^--name="/) {
             name = $0
             sub(/^--name="/, "", name)
@@ -594,20 +789,34 @@ convert_and_apply_bat() {
             next
         }
 
-        # Strip quotes around file paths
-        gsub(/"/, "")
-
-        # In ipset_mode == any, drop --ipset=...ipset-all.txt so IP profiles match all non-excluded IPs
-        if (ipset_mode == "any" && $0 ~ /^--ipset=.*ipset-all\.txt$/) {
+        # Preserve inline Lua code intact without splitting on spaces
+        if ($0 ~ /^--lua-init="[^@]/) {
+            sub(/^--lua-init="/, "--lua-init=")
+            sub(/"$/, "")
+            print $0
             next
         }
 
-        # Optional Linux/OpenWrt ip_ttl=5 adaptation for fake rules without explicit ttl/autottl
-        if (auto_ttl5 == "1" && $0 ~ /^--lua-desync=fake:/ && $0 !~ /ip_ttl=/ && $0 !~ /ip_autottl=/) {
-            $0 = $0 ":ip_ttl=5"
+        gsub(/"/, "")
+
+        if (ipset_mode == "any" && $0 ~ /^--ipset=.*ipset-all\.txt$/) next
+
+        # Smart TTL / AutoTTL injection for fake rules lacking explicit ttl/autottl
+        if ($0 ~ /^--lua-desync=fake:/ && $0 !~ /ip_ttl=/ && $0 !~ /ip_autottl=/) {
+            if (ttl_mode == "ttl5") {
+                $0 = $0 ":ip_ttl=5"
+            } else if (ttl_mode == "custom") {
+                $0 = $0 ":ip_ttl=" ttl_custom
+            } else if (ttl_mode == "autottl") {
+                # TCP has SYN-ACK incoming TTL cached; first outgoing UDP packet needs fixed TTL fallback
+                if (proto == "udp") {
+                    $0 = $0 ":ip_ttl=" ttl_custom
+                } else {
+                    $0 = $0 ":ip_autottl=-2,3-20"
+                }
+            }
         }
 
-        # Split multi-flag lines like "--hostlist=a --hostlist=b" cleanly onto separate lines
         n = split($0, parts, /[ \t]+/)
         for (i = 1; i <= n; i++) {
             if (parts[i] != "") print parts[i]
@@ -620,11 +829,9 @@ convert_and_apply_bat() {
         return 1
     fi
 
-    # Preserve current FLOWOFFLOAD setting
     local cur_offload
     cur_offload=$(uci -q get zapret2.config.FLOWOFFLOAD 2>/dev/null || echo "hardware")
 
-    # Write clean /etc/config/zapret2
     {
         cat <<EOF
 
@@ -678,14 +885,10 @@ EOF
     if is_zapret2_running; then
         ACTIVE_STRATEGY="$strat_name"
         save_settings
-        if [ "$quiet" = "0" ]; then
-            printf "${C_GREEN}[OK] Стратегия '%s' сконвертирована и запущена!${C_RESET}\n" "$strat_name"
-        fi
+        [ "$quiet" = "0" ] && printf "${C_GREEN}[OK] Стратегия '%s' сконвертирована и запущена!${C_RESET}\n" "$strat_name"
         return 0
     else
-        if [ "$quiet" = "0" ]; then
-            printf "${C_RED}[!] nfqws2 не запустился после применения '%s'. Проверьте логи.${C_RESET}\n" "$strat_name"
-        fi
+        [ "$quiet" = "0" ] && printf "${C_RED}[!] nfqws2 не запустился после применения '%s'.${C_RESET}\n" "$strat_name"
         return 1
     fi
 }
@@ -693,12 +896,10 @@ EOF
 menu_select_strategy() {
     clear_screen
     if ! is_zapret2_installed; then
-        printf "${C_RED}[!] Сначала установите zapret2 (пункт 1).${C_RESET}\n"
+        printf "${C_RED}[!] Сначала установите zapret2 (пункт 2).${C_RESET}\n"
         return
     fi
     ensure_assets_present || return
-    printf "${C_CYAN}[*] Загружаю список стратегий Flowseal с GitHub...${C_RESET}\n"
-    fetch_strategy_list || return
 
     clear_screen
     local list_file="${CACHE_DIR}/strategies.list"
@@ -730,30 +931,110 @@ menu_select_strategy() {
 }
 
 # ==============================================================================
-# 4. BENCHMARK / TEST STRATEGIES DIRECTLY ON ROUTER
+# 4. BENCHMARK ENGINE (8 TARGETS + LATENCY TIE-BREAKER + --no-keepalive)
 # ==============================================================================
+LAST_TEST_MS=0
+
 test_one_url() {
-    # $1 = url, $2 = min_bytes (0 = any HTTP code > 000)
-    local url="$1" min_b="${2:-0}" out code bytes
-    out=$(curl -4 -sS -o /dev/null -w '%{http_code} %{size_download}' --connect-timeout 3 --max-time 4 "$url" 2>/dev/null || echo "000 0")
-    code=$(echo "$out" | awk '{print $1}')
-    bytes=$(echo "$out" | awk '{print $2}')
-    [ -z "$code" ] && code="000"
-    [ -z "$bytes" ] && bytes="0"
-    if [ "$code" != "000" ] && [ "$bytes" -ge "$min_b" ] 2>/dev/null; then
-        return 0
+    # $1 = url, $2 = min_bytes
+    # Sets LAST_TEST_MS and returns 0 on pass, 1 on fail
+    local url="$1" min_b="${2:-0}" out
+    out=$(curl -4 -sS --no-keepalive -o /dev/null -w '%{http_code} %{size_download} %{time_total}' --connect-timeout 3 --max-time 4 "$url" 2>/dev/null || echo "000 0 4.000")
+    LAST_TEST_MS=$(printf "%s" "$out" | awk '{printf "%d", ($3 + 0) * 1000}')
+    printf "%s" "$out" | awk -v minb="$min_b" '{
+        code = $1
+        bytes = $2 + 0
+        if (code != "000" && code != "" && bytes >= minb) exit 0
+        exit 1
+    }'
+}
+
+eval_one_strategy() {
+    # Evaluates currently applied strategy against 8 targets:
+    # YT, IMG, DC, CDN, FIL, CF(87KB), PW(25KB), RU
+    # Outputs: "sort_key|ok|total_ms|strat|detail"
+    local strat="$1"
+    local ok=0 total_ms=0 detail=""
+
+    if test_one_url "https://www.youtube.com" 10000; then
+        ok=$((ok+1)); detail="${detail}YT+ "; total_ms=$((total_ms + LAST_TEST_MS))
+    else
+        detail="${detail}YT- "; total_ms=$((total_ms + 4000))
     fi
-    return 1
+
+    if test_one_url "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" 1000; then
+        ok=$((ok+1)); detail="${detail}IMG+ "; total_ms=$((total_ms + LAST_TEST_MS))
+    else
+        detail="${detail}IMG- "; total_ms=$((total_ms + 4000))
+    fi
+
+    if test_one_url "https://discord.com" 10000; then
+        ok=$((ok+1)); detail="${detail}DC+ "; total_ms=$((total_ms + LAST_TEST_MS))
+    else
+        detail="${detail}DC- "; total_ms=$((total_ms + 4000))
+    fi
+
+    if test_one_url "https://cdn.discordapp.com" 0; then
+        ok=$((ok+1)); detail="${detail}CDN+ "; total_ms=$((total_ms + LAST_TEST_MS))
+    else
+        detail="${detail}CDN- "; total_ms=$((total_ms + 4000))
+    fi
+
+    if test_one_url "https://discord-attachments-uploads-prd.storage.googleapis.com" 0; then
+        ok=$((ok+1)); detail="${detail}FIL+ "; total_ms=$((total_ms + LAST_TEST_MS))
+    else
+        detail="${detail}FIL- "; total_ms=$((total_ms + 4000))
+    fi
+
+    # 16KB TSPU freeze check #1: Cloudflare CDN 87KB asset
+    if test_one_url "https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js" 80000; then
+        ok=$((ok+1)); detail="${detail}CF+ "; total_ms=$((total_ms + LAST_TEST_MS))
+    else
+        detail="${detail}CF- "; total_ms=$((total_ms + 4000))
+    fi
+
+    # 16KB TSPU freeze check #2: Hetzner (portwatch-vi.xyz >= 25KB)
+    if test_one_url "https://portwatch-vi.xyz/" 25000; then
+        ok=$((ok+1)); detail="${detail}PW+ "; total_ms=$((total_ms + LAST_TEST_MS))
+    else
+        detail="${detail}PW- "; total_ms=$((total_ms + 4000))
+    fi
+
+    if test_one_url "https://ya.ru" 0; then
+        ok=$((ok+1)); detail="${detail}RU+"; total_ms=$((total_ms + LAST_TEST_MS))
+    else
+        detail="${detail}RU-"; total_ms=$((total_ms + 4000))
+    fi
+
+    # Composite numeric sort key: higher score wins; on equal score, lower latency wins!
+    local sort_key=$((ok * 1000000 - total_ms))
+    [ "$sort_key" -lt 0 ] && sort_key=0
+
+    if [ "$ok" -ge 7 ]; then
+        printf "%-34s | ${C_GREEN}%d / 8 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
+    elif [ "$ok" -ge 5 ]; then
+        printf "%-34s | ${C_YELLOW}%d / 8 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
+    else
+        printf "%-34s | ${C_RED}%d / 8 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
+    fi
+
+    printf "%08d|%d|%d|%s|%s\n" "$sort_key" "$ok" "$total_ms" "$strat" "$detail"
+}
+
+print_bench_header() {
+    print_quick_warnings
+    printf "${C_CYAN}Цели (8 шт.): YT, IMG, Discord, CDN, Files, CF-87KB, PortWatch-26KB, Ya.ru${C_RESET}\n"
+    printf "%-34s | %-6s | %-7s | %s\n" "Стратегия" "Итог" "Время" "Детали"
+    printf -- "-----------------------------------+--------+---------+-----------------------------------------\n"
 }
 
 menu_benchmark() {
     clear_screen
     if ! is_zapret2_installed; then
-        printf "${C_RED}[!] Сначала установите zapret2 (пункт 1).${C_RESET}\n"
+        printf "${C_RED}[!] Сначала установите zapret2 (пункт 2).${C_RESET}\n"
         return
     fi
     ensure_assets_present || return
-    fetch_strategy_list || return
 
     local list_file="${CACHE_DIR}/strategies.list"
     local total
@@ -761,8 +1042,9 @@ menu_benchmark() {
 
     clear_screen
     printf "${C_BOLD}Тестирование стратегий на роутере:${C_RESET}\n"
-    echo "  1. Быстрый тест (популярные: SIMPLE FAKE ALT2, ALT, ALT4, ALT11, FAKE TLS AUTO, EXP)"
-    echo "  2. Полный тест ВСЕХ стратегий (${total} шт., займёт ~3-5 минут)"
+    print_quick_warnings
+    echo "  1. Быстрый тест (8 популярных: EXP, SIMPLE FAKE ALT2/ALT, ALT, ALT4, ALT11, FAKE TLS AUTO/ALT2)"
+    echo "  2. Полный тест ВСЕХ стратегий (${total} шт., ~3-5 минут)"
     echo "  0. Назад"
     printf "Выбор: "
     ask_input mode
@@ -772,14 +1054,14 @@ menu_benchmark() {
         1)
             : > "$test_list"
             for s in \
+                "general (EXP).bat" \
                 "general (SIMPLE FAKE ALT2).bat" \
                 "general (SIMPLE FAKE ALT).bat" \
                 "general (ALT).bat" \
                 "general (ALT4).bat" \
                 "general (ALT11).bat" \
                 "general (FAKE TLS AUTO).bat" \
-                "general (FAKE TLS AUTO ALT2).bat" \
-                "general (EXP).bat"
+                "general (FAKE TLS AUTO ALT2).bat"
             do
                 grep -Fx "$s" "$list_file" >> "$test_list" 2>/dev/null || true
             done
@@ -793,7 +1075,6 @@ menu_benchmark() {
     esac
 
     clear_screen
-    # Save current config so we can restore if user cancels
     local saved_uci="${CACHE_DIR}/pre_bench_zapret2.uci"
     local saved_strat="$ACTIVE_STRATEGY"
     cp -f "$Z2_UCI" "$saved_uci"
@@ -801,59 +1082,37 @@ menu_benchmark() {
     local results_file="${CACHE_DIR}/bench_results.txt"
     : > "$results_file"
 
-    printf "${C_CYAN}Тестируемые цели (7 шт.): YT, YT-Img, Discord, DC-CDN, DC-Files, PortWatch(>=25KB), Ya.ru${C_RESET}\n"
-    printf "%-34s | %-6s | %s\n" "Стратегия" "Итог" "Детали"
-    printf -- "-----------------------------------+--------+--------------------------------------\n"
+    print_bench_header
 
-    local strat ok detail
+    local strat row
     while IFS= read -r strat; do
         [ -z "$strat" ] && continue
         if ! convert_and_apply_bat "$strat" 1; then
-            printf "%-34s | ${C_RED}CRASH ${C_RESET} | nfqws2 не стартовал\n" "$strat"
-            printf "0|%s|CRASH\n" "$strat" >> "$results_file"
+            printf "%-34s | ${C_RED}CRASH ${C_RESET} |    -    | nfqws2 не стартовал\n" "$strat"
+            printf "00000000|0|99999|%s|CRASH\n" "$strat" >> "$results_file"
             continue
         fi
-
-        ok=0
-        detail=""
-        if test_one_url "https://www.youtube.com" 10000; then ok=$((ok+1)); detail="${detail}YT+ "; else detail="${detail}YT- "; fi
-        if test_one_url "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" 1000; then ok=$((ok+1)); detail="${detail}IMG+ "; else detail="${detail}IMG- "; fi
-        if test_one_url "https://discord.com" 10000; then ok=$((ok+1)); detail="${detail}DC+ "; else detail="${detail}DC- "; fi
-        if test_one_url "https://cdn.discordapp.com" 0; then ok=$((ok+1)); detail="${detail}CDN+ "; else detail="${detail}CDN- "; fi
-        if test_one_url "https://discord-attachments-uploads-prd.storage.googleapis.com" 0; then ok=$((ok+1)); detail="${detail}FIL+ "; else detail="${detail}FIL- "; fi
-        if test_one_url "https://portwatch-vi.xyz/" 25000; then ok=$((ok+1)); detail="${detail}PW+ "; else detail="${detail}PW- "; fi
-        if test_one_url "https://ya.ru" 0; then ok=$((ok+1)); detail="${detail}RU+"; else detail="${detail}RU-"; fi
-
-        if [ "$ok" -ge 6 ]; then
-            printf "%-34s | ${C_GREEN}%d / 7 ${C_RESET} | %s\n" "$strat" "$ok" "$detail"
-        elif [ "$ok" -ge 4 ]; then
-            printf "%-34s | ${C_YELLOW}%d / 7 ${C_RESET} | %s\n" "$strat" "$ok" "$detail"
-        else
-            printf "%-34s | ${C_RED}%d / 7 ${C_RESET} | %s\n" "$strat" "$ok" "$detail"
-        fi
-        printf "%d|%s|%s\n" "$ok" "$strat" "$detail" >> "$results_file"
+        row=$(eval_one_strategy "$strat")
+        printf "%s\n" "$row" >> "$results_file"
     done < "$test_list"
 
     local sorted_file="${CACHE_DIR}/bench_sorted.txt"
     sort -nr "$results_file" > "$sorted_file"
 
     echo ""
-    printf "${C_BOLD}=== РЕЙТИНГ СТРАТЕГИЙ (ЛУЧШИЕ СВЕРХУ) ===${C_RESET}\n"
-    head -n 10 "$sorted_file" | while IFS='|' read -r sc st dt; do
-        printf "  ${C_GREEN}%d/7${C_RESET}  %-34s  %s\n" "$sc" "$st" "$dt"
+    printf "${C_BOLD}=== РЕЙТИНГ СТРАТЕГИЙ (С УЧЁТОМ СКОРОСТИ ОТКЛИКА) ===${C_RESET}\n"
+    head -n 10 "$sorted_file" | while IFS='|' read -r _sk sc ms st dt; do
+        printf "  ${C_GREEN}%s/8${C_RESET} (%5dms)  %-34s  %s\n" "$sc" "$ms" "$st" "$dt"
     done
 
-    local best_strat best_score
-    best_score=$(head -n 1 "$sorted_file" | cut -d'|' -f1)
-    best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f2)
+    local best_score best_ms best_strat
+    best_score=$(head -n 1 "$sorted_file" | cut -d'|' -f2)
+    best_ms=$(head -n 1 "$sorted_file" | cut -d'|' -f3)
+    best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f4)
 
     echo ""
-    if [ -n "$best_strat" ] && [ "$best_score" -gt 0 ] 2>/dev/null; then
-        printf "${C_GREEN}Лучшая стратегия: %s (%s/7)${C_RESET}\n" "$best_strat" "$best_score"
-        if [ "${AUTO_APPLY:-0}" = "1" ]; then
-            convert_and_apply_bat "$best_strat" 0
-            return 0
-        fi
+    if [ -n "$best_strat" ] && [ "${best_score:-0}" -gt 0 ] 2>/dev/null; then
+        printf "${C_GREEN}Лучшая стратегия: %s (%s/8, %s мс)${C_RESET}\n" "$best_strat" "$best_score" "$best_ms"
         printf "Применить её сейчас? [Y/n]: "
         ask_input yn
         case "$yn" in
@@ -885,12 +1144,11 @@ menu_benchmark() {
 auto_setup_all() {
     clear_screen
     printf "${C_BOLD}${C_CYAN}=== АВТОМАТИЧЕСКАЯ НАСТРОЙКА Z2FLOW ===${C_RESET}\n\n"
+    print_quick_warnings
 
-    # 1. Install or update zapret2 if newer release exists
-    local tag_json="${CACHE_DIR}/z2_release.json" latest_tag="" cur_ver=""
-    if http_get "$ZAPRET2_API" "$tag_json" 2>/dev/null; then
-        latest_tag=$(tr ',' '\n' < "$tag_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-    fi
+    # 1. Install or update zapret2
+    local latest_tag cur_ver
+    latest_tag=$(get_latest_zapret2_tag)
 
     if ! is_zapret2_installed; then
         printf "${C_CYAN}[1/4] zapret2 не установлен — устанавливаю последнюю версию...${C_RESET}\n"
@@ -906,11 +1164,11 @@ auto_setup_all() {
         fi
     fi
 
-    # 2. Update Flowseal lists, fake blobs and Lua scripts
-    printf "\n${C_CYAN}[2/4] Обновляю листы, фейки (.bin) и Lua-скрипты Flowseal...${C_RESET}\n"
+    # 2. Sync Flowseal tarball bundle
+    printf "\n${C_CYAN}[2/4] Синхронизирую стратегии, листы, фейки и Lua-скрипты Flowseal...${C_RESET}\n"
     update_flowseal_assets || return 1
 
-    # 3. Configure optimal Flow Offloading (hardware in zapret2, off in fw4)
+    # 3. Optimal Flow Offloading
     printf "\n${C_CYAN}[3/4] Настраиваю Flow Offloading (hardware в zapret2, fw4=0/0)...${C_RESET}\n"
     uci set firewall.@defaults[0].flow_offloading='0'
     uci set firewall.@defaults[0].flow_offloading_hw='0'
@@ -919,10 +1177,8 @@ auto_setup_all() {
     uci set zapret2.config.FLOWOFFLOAD='hardware'
     uci commit zapret2
 
-    # 4. Run benchmark and auto-apply best strategy
-    printf "\n${C_CYAN}[4/4] Подбираю лучшую стратегию для вашего провайдера...${C_RESET}\n"
-    fetch_strategy_list || return 1
-
+    # 4. Benchmark & Auto-Apply
+    printf "\n${C_CYAN}[4/4] Подбираю самую быструю и стабильную стратегию...${C_RESET}\n"
     local list_file="${CACHE_DIR}/strategies.list"
     local test_list="${CACHE_DIR}/bench_targets.list"
     : > "$test_list"
@@ -941,69 +1197,45 @@ auto_setup_all() {
 
     local results_file="${CACHE_DIR}/bench_results.txt"
     : > "$results_file"
+    print_bench_header
 
-    printf "${C_CYAN}Тестируемые цели (7 шт.): YT, YT-Img, Discord, DC-CDN, DC-Files, PortWatch(>=25KB), Ya.ru${C_RESET}\n"
-    printf "%-34s | %-6s | %s\n" "Стратегия" "Итог" "Детали"
-    printf -- "-----------------------------------+--------+--------------------------------------\n"
-
-    local strat ok detail
+    local strat row
     while IFS= read -r strat; do
         [ -z "$strat" ] && continue
         if ! convert_and_apply_bat "$strat" 1; then
-            printf "%-34s | ${C_RED}CRASH ${C_RESET} | nfqws2 не стартовал\n" "$strat"
-            printf "0|%s|CRASH\n" "$strat" >> "$results_file"
+            printf "%-34s | ${C_RED}CRASH ${C_RESET} |    -    | nfqws2 не стартовал\n" "$strat"
+            printf "00000000|0|99999|%s|CRASH\n" "$strat" >> "$results_file"
             continue
         fi
-        ok=0; detail=""
-        if test_one_url "https://www.youtube.com" 10000; then ok=$((ok+1)); detail="${detail}YT+ "; else detail="${detail}YT- "; fi
-        if test_one_url "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" 1000; then ok=$((ok+1)); detail="${detail}IMG+ "; else detail="${detail}IMG- "; fi
-        if test_one_url "https://discord.com" 10000; then ok=$((ok+1)); detail="${detail}DC+ "; else detail="${detail}DC- "; fi
-        if test_one_url "https://cdn.discordapp.com" 0; then ok=$((ok+1)); detail="${detail}CDN+ "; else detail="${detail}CDN- "; fi
-        if test_one_url "https://discord-attachments-uploads-prd.storage.googleapis.com" 0; then ok=$((ok+1)); detail="${detail}FIL+ "; else detail="${detail}FIL- "; fi
-        if test_one_url "https://portwatch-vi.xyz/" 25000; then ok=$((ok+1)); detail="${detail}PW+ "; else detail="${detail}PW- "; fi
-        if test_one_url "https://ya.ru" 0; then ok=$((ok+1)); detail="${detail}RU+"; else detail="${detail}RU-"; fi
-
-        if [ "$ok" -ge 6 ]; then
-            printf "%-34s | ${C_GREEN}%d / 7 ${C_RESET} | %s\n" "$strat" "$ok" "$detail"
-        elif [ "$ok" -ge 4 ]; then
-            printf "%-34s | ${C_YELLOW}%d / 7 ${C_RESET} | %s\n" "$strat" "$ok" "$detail"
-        else
-            printf "%-34s | ${C_RED}%d / 7 ${C_RESET} | %s\n" "$strat" "$ok" "$detail"
-        fi
-        printf "%d|%s|%s\n" "$ok" "$strat" "$detail" >> "$results_file"
+        row=$(eval_one_strategy "$strat")
+        printf "%s\n" "$row" >> "$results_file"
     done < "$test_list"
 
     local sorted_file="${CACHE_DIR}/bench_sorted.txt"
     sort -nr "$results_file" > "$sorted_file"
-    local best_score best_strat
-    best_score=$(head -n 1 "$sorted_file" | cut -d'|' -f1)
-    best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f2)
+    local best_score best_ms best_strat
+    best_score=$(head -n 1 "$sorted_file" | cut -d'|' -f2)
+    best_ms=$(head -n 1 "$sorted_file" | cut -d'|' -f3)
+    best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f4)
 
-    # If top-8 didn't reach 6/7, automatically test remaining strategies too
-    if [ "${best_score:-0}" -lt 6 ] 2>/dev/null; then
-        printf "\n${C_YELLOW}[*] В быстром наборе лучший результат %s/7 — допроверяю остальные стратегии...${C_RESET}\n" "${best_score:-0}"
+    # Expand search if top-8 didn't hit >= 7/8
+    if [ "${best_score:-0}" -lt 7 ] 2>/dev/null; then
+        printf "\n${C_YELLOW}[*] В быстром наборе лучший результат %s/8 — проверяю остальные стратегии...${C_RESET}\n" "${best_score:-0}"
         while IFS= read -r strat; do
             [ -z "$strat" ] && continue
             grep -Fx "$strat" "$test_list" >/dev/null 2>&1 && continue
             if ! convert_and_apply_bat "$strat" 1; then
-                printf "%-34s | ${C_RED}CRASH ${C_RESET} | nfqws2 не стартовал\n" "$strat"
+                printf "%-34s | ${C_RED}CRASH ${C_RESET} |    -    | nfqws2 не стартовал\n" "$strat"
                 continue
             fi
-            ok=0; detail=""
-            if test_one_url "https://www.youtube.com" 10000; then ok=$((ok+1)); detail="${detail}YT+ "; else detail="${detail}YT- "; fi
-            if test_one_url "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" 1000; then ok=$((ok+1)); detail="${detail}IMG+ "; else detail="${detail}IMG- "; fi
-            if test_one_url "https://discord.com" 10000; then ok=$((ok+1)); detail="${detail}DC+ "; else detail="${detail}DC- "; fi
-            if test_one_url "https://cdn.discordapp.com" 0; then ok=$((ok+1)); detail="${detail}CDN+ "; else detail="${detail}CDN- "; fi
-            if test_one_url "https://discord-attachments-uploads-prd.storage.googleapis.com" 0; then ok=$((ok+1)); detail="${detail}FIL+ "; else detail="${detail}FIL- "; fi
-            if test_one_url "https://portwatch-vi.xyz/" 25000; then ok=$((ok+1)); detail="${detail}PW+ "; else detail="${detail}PW- "; fi
-            if test_one_url "https://ya.ru" 0; then ok=$((ok+1)); detail="${detail}RU+"; else detail="${detail}RU-"; fi
-            printf "%-34s | %d / 7  | %s\n" "$strat" "$ok" "$detail"
-            printf "%d|%s|%s\n" "$ok" "$strat" "$detail" >> "$results_file"
-            [ "$ok" -eq 7 ] && break
+            row=$(eval_one_strategy "$strat")
+            printf "%s\n" "$row" >> "$results_file"
+            [ "$(printf "%s" "$row" | cut -d'|' -f2)" -eq 8 ] && break
         done < "$list_file"
         sort -nr "$results_file" > "$sorted_file"
-        best_score=$(head -n 1 "$sorted_file" | cut -d'|' -f1)
-        best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f2)
+        best_score=$(head -n 1 "$sorted_file" | cut -d'|' -f2)
+        best_ms=$(head -n 1 "$sorted_file" | cut -d'|' -f3)
+        best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f4)
     fi
 
     echo ""
@@ -1011,7 +1243,7 @@ auto_setup_all() {
         convert_and_apply_bat "$best_strat" 0
         printf "\n${C_BOLD}${C_GREEN}=== АВТОНАСТРОЙКА ЗАВЕРШЕНА ===${C_RESET}\n"
         printf "  zapret2:    %s\n" "$(get_zapret2_version)"
-        printf "  Стратегия:  %s (%s/7)\n" "$best_strat" "$best_score"
+        printf "  Стратегия:  %s (%s/8, %s мс)\n" "$best_strat" "$best_score" "$best_ms"
         printf "  Offloading: %s\n" "$(get_flowoffload_status)"
     else
         printf "${C_RED}[!] Не удалось подобрать стратегию.${C_RESET}\n"
@@ -1053,7 +1285,91 @@ menu_flow_offloading() {
 }
 
 # ==============================================================================
-# 6. CONVERTER SETTINGS (GameFilter / IPSet / YouTube WS / Auto TTL5)
+# 6. USER DOMAINS MANAGER (list-general-user.txt & list-exclude-user.txt)
+# ==============================================================================
+normalize_domain() {
+    printf "%s" "$1" | tr 'A-Z' 'a-z' | sed -e 's|^https\?://||' -e 's|/.*$||' -e 's|:.*$||' -e 's|^www\.||' -e 's|[[:space:]]||g'
+}
+
+manage_one_user_list() {
+    # $1 = file_path, $2 = title
+    local file="$1" title="$2"
+    ensure_user_lists
+    while true; do
+        clear_screen
+        printf "${C_BOLD}%s${C_RESET}\n" "$title"
+        printf "${C_GRAY}Файл: %s${C_RESET}\n\n" "$file"
+        local i=0 line
+        while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            [ "$line" = "domain.example.abc" ] && continue
+            case "$line" in \#*) continue ;; esac
+            i=$((i + 1))
+            printf "  %2d. %s\n" "$i" "$line"
+        done < "$file"
+        [ "$i" -eq 0 ] && printf "  ${C_GRAY}(список пуст)${C_RESET}\n"
+
+        echo ""
+        echo "  1. Добавить домен"
+        echo "  2. Удалить домен"
+        echo "  0. Назад"
+        printf "Выбор: "
+        ask_input act
+        case "$act" in
+            1)
+                printf "Введите домен (например, example.com): "
+                ask_input raw_dom
+                local dom
+                dom=$(normalize_domain "$raw_dom")
+                if [ -n "$dom" ]; then
+                    if ! grep -Fx "$dom" "$file" >/dev/null 2>&1; then
+                        printf "%s\n" "$dom" >> "$file"
+                        is_zapret2_running && /etc/init.d/zapret2 restart >/dev/null 2>&1
+                        printf "${C_GREEN}[+] Добавлен: %s (zapret2 перезапущен)${C_RESET}\n" "$dom"
+                        sleep 1
+                    fi
+                fi
+                ;;
+            2)
+                printf "Введите домен для удаления: "
+                ask_input raw_dom
+                local dom
+                dom=$(normalize_domain "$raw_dom")
+                if [ -n "$dom" ]; then
+                    grep -Fxv "$dom" "$file" > "${file}.tmp" 2>/dev/null || true
+                    [ -s "${file}.tmp" ] || printf "domain.example.abc\n" > "${file}.tmp"
+                    mv -f "${file}.tmp" "$file"
+                    is_zapret2_running && /etc/init.d/zapret2 restart >/dev/null 2>&1
+                    printf "${C_YELLOW}[-] Удалён: %s (zapret2 перезапущен)${C_RESET}\n" "$dom"
+                    sleep 1
+                fi
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+}
+
+menu_user_domains() {
+    while true; do
+        clear_screen
+        printf "${C_BOLD}Управление своими доменами:${C_RESET}\n"
+        echo "  1. Свои домены для ОБХОДА      (list-general-user.txt)"
+        echo "  2. Свои домены-ИСКЛЮЧЕНИЯ      (list-exclude-user.txt — банки, игры, RU-сайты)"
+        echo "  0. Назад"
+        printf "Выбор: "
+        ask_input ch
+        case "$ch" in
+            1) manage_one_user_list "${Z2_LISTS}/list-general-user.txt" "Свои домены для обхода DPI" ;;
+            2) manage_one_user_list "${Z2_LISTS}/list-exclude-user.txt" "Свои домены-исключения (не трогать DPI)" ;;
+            *) break ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# 7. CONVERTER SETTINGS (GameFilter / IPSet / YouTube WS / Smart TTL)
 # ==============================================================================
 menu_settings() {
     while true; do
@@ -1062,8 +1378,8 @@ menu_settings() {
         printf "  1. Game Filter     [%s] (TCP: %s, UDP: %s)\n" "$GAME_FILTER_MODE" "$GAME_TCP_RANGE" "$GAME_UDP_RANGE"
         printf "  2. IPSet Filter    [%s]\n" "$IPSET_MODE"
         printf "  3. YouTube WS      [%s]\n" "$YOUTUBE_WS_MODE"
-        printf "  4. Auto ip_ttl=5   [%s]\n" "$([ "$AUTO_TTL5" = "1" ] && echo "enabled" || echo "disabled")"
-        echo "  0. Назад"
+        printf "  4. Режим TTL фейков [%s]\n" "$(get_ttl_label)"
+        echo "  0. Назад (при смене настроек перевыберите стратегию в п.3)"
         printf "Выбор: "
         ask_input ch
         case "$ch" in
@@ -1104,7 +1420,25 @@ menu_settings() {
                 save_settings
                 ;;
             4)
-                if [ "$AUTO_TTL5" = "1" ]; then AUTO_TTL5="0"; else AUTO_TTL5="1"; fi
+                echo "  Режим TTL для fake-пакетов:"
+                echo "    1) ttl5    — фиксированный ip_ttl=5 (быстро и надёжно на большинстве ТСПУ)"
+                echo "    2) autottl — ip_autottl=-2,3-20 на TCP + ip_ttl=${TTL_CUSTOM} на UDP (автоподстройка под хопы)"
+                echo "    3) custom  — задать свой фиксированный ip_ttl (3..15)"
+                echo "    4) off     — ничего не добавлять (чистый .bat из Flowseal)"
+                printf "  Выбор: "
+                ask_input tm
+                case "$tm" in
+                    1) TTL_MODE="ttl5" ;;
+                    2) TTL_MODE="autottl" ;;
+                    3)
+                        printf "  Введите число TTL (например, 4..8): "
+                        ask_input tv
+                        case "$tv" in
+                            [1-9]|[1][0-9]) TTL_CUSTOM="$tv"; TTL_MODE="custom" ;;
+                        esac
+                        ;;
+                    4) TTL_MODE="off" ;;
+                esac
                 save_settings
                 ;;
             0|"")
@@ -1115,12 +1449,17 @@ menu_settings() {
 }
 
 # ==============================================================================
-# 7. LOCAL BACKUP / RESTORE
+# 8. LOCAL BACKUP / RESTORE
 # ==============================================================================
 menu_backup_restore() {
     clear_screen
+    local bdir="$BACKUP_DIR"
+    is_low_flash && bdir="/tmp/z2flow_backups"
+    mkdir -p "$bdir"
+
     printf "${C_BOLD}Бэкап / Восстановление конфигурации zapret2:${C_RESET}\n"
-    echo "  1. Сохранить бэкап текущей стратегии в ${BACKUP_DIR}"
+    printf "${C_GRAY}Папка: %s${C_RESET}\n\n" "$bdir"
+    echo "  1. Сохранить бэкап текущей стратегии"
     echo "  2. Восстановить из бэкапа"
     echo "  0. Назад"
     printf "Выбор: "
@@ -1129,14 +1468,14 @@ menu_backup_restore() {
         1)
             local ts file
             ts=$(date +%Y%m%d_%H%M%S)
-            file="${BACKUP_DIR}/zapret2_${ts}.tar.gz"
+            file="${bdir}/zapret2_${ts}.tar.gz"
             tar -czf "$file" /etc/config/zapret2 /etc/z2flow /opt/zapret2/lua/flowseal-blobs.lua /opt/zapret2/lua/wssize-*.lua /opt/zapret2/files/fake/flowseal /opt/zapret2/ipset/flowseal 2>/dev/null || \
                 tar -czf "$file" /etc/config/zapret2 /etc/z2flow 2>/dev/null
             printf "${C_GREEN}[OK] Бэкап сохранён: %s${C_RESET}\n" "$file"
             ;;
         2)
             local i=0 f list="${CACHE_DIR}/backups.list"
-            ls -1t "${BACKUP_DIR}"/*.tar.gz 2>/dev/null > "$list"
+            ls -1t "${bdir}"/*.tar.gz 2>/dev/null > "$list"
             if [ ! -s "$list" ]; then
                 printf "${C_YELLOW}Бэкапов пока нет.${C_RESET}\n"
                 return
@@ -1166,9 +1505,9 @@ menu_backup_restore() {
 show_menu() {
     while true; do
         clear_screen
-        printf "${C_BOLD}${C_CYAN}========================================================${C_RESET}\n"
-        printf "${C_BOLD}   Z2FLOW — Flowseal -> OpenWrt zapret2 Manager${C_RESET}\n"
-        printf "${C_CYAN}========================================================${C_RESET}\n"
+        printf "${C_BOLD}${C_CYAN}============================================================${C_RESET}\n"
+        printf "${C_BOLD}   Z2FLOW v%s — Flowseal -> OpenWrt zapret2 Manager${C_RESET}\n" "$Z2FLOW_VERSION"
+        printf "${C_CYAN}============================================================${C_RESET}\n"
 
         if is_zapret2_installed; then
             if is_zapret2_running; then
@@ -1182,27 +1521,30 @@ show_menu() {
 
         printf "  Стратегия:     ${C_CYAN}%s${C_RESET}\n" "$(get_current_strategy)"
         printf "  Offloading:    %s\n" "$(get_flowoffload_status)"
-        printf "  Конвертер:     Game=%s | IPSet=%s | YT-WS=%s | TTL5=%s\n" \
-            "$GAME_FILTER_MODE" "$IPSET_MODE" "$YOUTUBE_WS_MODE" "$AUTO_TTL5"
-        printf "${C_CYAN}--------------------------------------------------------${C_RESET}\n"
+        printf "  Конвертер:     Game=%s | IPSet=%s | YT-WS=%s | TTL=%s\n" \
+            "$GAME_FILTER_MODE" "$IPSET_MODE" "$YOUTUBE_WS_MODE" "$TTL_MODE"
+        print_quick_warnings
+        printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n"
 
-        printf "  ${C_GREEN}1. Автоматическая настройка (установить/обновить + подобрать и поставить лучшую)${C_RESET}\n"
+        printf "  ${C_GREEN}1. Автоматическая настройка (установить/обновить + подобрать лучшую)${C_RESET}\n"
         if is_zapret2_installed; then
             echo "  2. zapret2 [УСТАНОВЛЕН] — Обновить / Удалить"
         else
             echo "  2. Установить zapret2 (1andrevich/zapret2-openwrt)"
         fi
-        echo "  3. Выбрать и поставить стратегию из Flowseal (GitHub)"
-        echo "  4. Тест стратегий на роутере (подобрать лучшую)"
+        echo "  3. Выбрать и поставить стратегию из Flowseal"
+        echo "  4. Тест стратегий на роутере (рейтинг + замер скорости)"
         echo "  5. Настроить Flow Offloading (hardware / software / none)"
-        echo "  6. Обновить листы, фейки (.bin) и Lua-скрипты Flowseal"
-        echo "  7. Настройки конвертера (GameFilter / IPSet / YT-WS / TTL5)"
-        echo "  8. Бэкап / Восстановление стратегии"
-        echo "  9. Перезапустить zapret2"
-        echo " 10. Установить / обновить команду 'z2flow' локально в /usr/bin/z2flow"
+        echo "  6. Мои домены (добавить в обход / в исключения)"
+        echo "  7. Обновить стратегии, листы, фейки и Lua-скрипты Flowseal"
+        echo "  8. Настройки конвертера (GameFilter / IPSet / YT-WS / AutoTTL)"
+        echo "  9. Диагностика роутера (проверка FakeIP, fw4, памяти)"
+        echo " 10. Бэкап / Восстановление стратегии"
+        echo " 11. Перезапустить zapret2"
+        echo " 12. Установить / обновить команду 'z2flow' в /usr/bin/z2flow"
         echo "  0. Выход"
-        printf "${C_CYAN}========================================================${C_RESET}\n"
-        printf "Выберите пункт (0-10): "
+        printf "${C_CYAN}============================================================${C_RESET}\n"
+        printf "Выберите пункт (0-12): "
         ask_input choice
 
         case "$choice" in
@@ -1211,10 +1553,12 @@ show_menu() {
             3) menu_select_strategy; pause ;;
             4) menu_benchmark; pause ;;
             5) menu_flow_offloading; pause ;;
-            6) clear_screen; update_flowseal_assets; pause ;;
-            7) menu_settings ;;
-            8) menu_backup_restore; pause ;;
-            9)
+            6) menu_user_domains ;;
+            7) clear_screen; update_flowseal_assets; pause ;;
+            8) menu_settings ;;
+            9) menu_diagnostics; pause ;;
+            10) menu_backup_restore; pause ;;
+            11)
                 clear_screen
                 if is_zapret2_installed; then
                     /opt/zapret2/sync_config.sh >/dev/null 2>&1
@@ -1223,7 +1567,7 @@ show_menu() {
                 fi
                 pause
                 ;;
-            10)
+            12)
                 clear_screen
                 printf "${C_CYAN}[*] Устанавливаю z2flow в /usr/bin/z2flow с GitHub...${C_RESET}\n"
                 if http_get "$Z2FLOW_SELF_URL" "/usr/bin/z2flow.tmp"; then
@@ -1243,20 +1587,23 @@ show_menu() {
     done
 }
 
-# Non-interactive CLI subcommands (for scripting / quick tests)
+# Non-interactive CLI subcommands
 init_dirs
 load_settings
 
 case "${1:-}" in
     --auto)          auto_setup_all ;;
     --update-assets) update_flowseal_assets ;;
-    --list)          fetch_strategy_list && cat "${CACHE_DIR}/strategies.list" ;;
+    --doctor)        menu_diagnostics ;;
+    --list)          ensure_assets_present >/dev/null && cat "${CACHE_DIR}/strategies.list" ;;
     --apply)         ensure_assets_present && convert_and_apply_bat "${2:-}" 0 ;;
     --status)
+        echo "version=${Z2FLOW_VERSION}"
         echo "installed=$(is_zapret2_installed && echo 1 || echo 0)"
         echo "running=$(is_zapret2_running && echo 1 || echo 0)"
         echo "strategy=$(get_current_strategy)"
         echo "offload=$(get_flowoffload_status)"
+        echo "ttl_mode=${TTL_MODE}"
         ;;
     *)               show_menu ;;
 esac
