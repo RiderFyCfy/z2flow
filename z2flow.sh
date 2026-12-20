@@ -72,11 +72,15 @@ clear_screen() {
 
 ask_input() {
     # Reads from /dev/tty so interactive menu works even via `wget -qO- ... | sh`
+    # Also strips CR (\r) and surrounding whitespace so 'n' / 'y' always match cleanly
+    local _val=""
     if [ -r /dev/tty ]; then
-        read -r "$1" </dev/tty
+        IFS= read -r _val </dev/tty || true
     else
-        read -r "$1"
+        IFS= read -r _val || true
     fi
+    _val=$(printf '%s' "$_val" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    eval "$1=\"\$_val\""
 }
 
 pause() {
@@ -846,16 +850,20 @@ menu_benchmark() {
     echo ""
     if [ -n "$best_strat" ] && [ "$best_score" -gt 0 ] 2>/dev/null; then
         printf "${C_GREEN}Лучшая стратегия: %s (%s/7)${C_RESET}\n" "$best_strat" "$best_score"
+        if [ "${AUTO_APPLY:-0}" = "1" ]; then
+            convert_and_apply_bat "$best_strat" 0
+            return 0
+        fi
         printf "Применить её сейчас? [Y/n]: "
         ask_input yn
         case "$yn" in
-            n|N)
+            n|N|no|NO|н|Н|нет|НЕТ)
                 cp -f "$saved_uci" "$Z2_UCI"
                 ACTIVE_STRATEGY="$saved_strat"
                 save_settings
                 /opt/zapret2/sync_config.sh >/dev/null 2>&1
                 /etc/init.d/zapret2 restart >/dev/null 2>&1
-                printf "${C_YELLOW}[*] Предыдущая конфигурация восстановлена.${C_RESET}\n"
+                printf "${C_YELLOW}[*] Отменено. Предыдущая конфигурация (%s) восстановлена.${C_RESET}\n" "${saved_strat:-предыдущая}"
                 ;;
             *)
                 convert_and_apply_bat "$best_strat" 0
@@ -868,6 +876,145 @@ menu_benchmark() {
         /opt/zapret2/sync_config.sh >/dev/null 2>&1
         /etc/init.d/zapret2 restart >/dev/null 2>&1
         printf "${C_RED}[!] Подходящая стратегия не найдена, восстановлена предыдущая.${C_RESET}\n"
+    fi
+}
+
+# ==============================================================================
+# AUTO SETUP (ONE-CLICK: INSTALL/UPDATE + ASSETS + OFFLOAD + BENCHMARK + APPLY)
+# ==============================================================================
+auto_setup_all() {
+    clear_screen
+    printf "${C_BOLD}${C_CYAN}=== АВТОМАТИЧЕСКАЯ НАСТРОЙКА Z2FLOW ===${C_RESET}\n\n"
+
+    # 1. Install or update zapret2 if newer release exists
+    local tag_json="${CACHE_DIR}/z2_release.json" latest_tag="" cur_ver=""
+    if http_get "$ZAPRET2_API" "$tag_json" 2>/dev/null; then
+        latest_tag=$(tr ',' '\n' < "$tag_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    fi
+
+    if ! is_zapret2_installed; then
+        printf "${C_CYAN}[1/4] zapret2 не установлен — устанавливаю последнюю версию...${C_RESET}\n"
+        install_zapret2_latest || return 1
+    else
+        cur_ver=$(get_zapret2_version)
+        local latest_num="${latest_tag#v}"
+        if [ -n "$latest_num" ] && ! printf '%s' "$cur_ver" | grep -q "$latest_num"; then
+            printf "${C_CYAN}[1/4] Найдено обновление zapret2 (%s -> %s) — обновляю...${C_RESET}\n" "$cur_ver" "$latest_tag"
+            install_zapret2_latest || true
+        else
+            printf "${C_GREEN}[1/4] zapret2 актуален (%s).${C_RESET}\n" "$cur_ver"
+        fi
+    fi
+
+    # 2. Update Flowseal lists, fake blobs and Lua scripts
+    printf "\n${C_CYAN}[2/4] Обновляю листы, фейки (.bin) и Lua-скрипты Flowseal...${C_RESET}\n"
+    update_flowseal_assets || return 1
+
+    # 3. Configure optimal Flow Offloading (hardware in zapret2, off in fw4)
+    printf "\n${C_CYAN}[3/4] Настраиваю Flow Offloading (hardware в zapret2, fw4=0/0)...${C_RESET}\n"
+    uci set firewall.@defaults[0].flow_offloading='0'
+    uci set firewall.@defaults[0].flow_offloading_hw='0'
+    uci commit firewall
+    /etc/init.d/firewall reload >/dev/null 2>&1 || true
+    uci set zapret2.config.FLOWOFFLOAD='hardware'
+    uci commit zapret2
+
+    # 4. Run benchmark and auto-apply best strategy
+    printf "\n${C_CYAN}[4/4] Подбираю лучшую стратегию для вашего провайдера...${C_RESET}\n"
+    fetch_strategy_list || return 1
+
+    local list_file="${CACHE_DIR}/strategies.list"
+    local test_list="${CACHE_DIR}/bench_targets.list"
+    : > "$test_list"
+    for s in \
+        "general (EXP).bat" \
+        "general (SIMPLE FAKE ALT2).bat" \
+        "general (SIMPLE FAKE ALT).bat" \
+        "general (ALT).bat" \
+        "general (ALT4).bat" \
+        "general (ALT11).bat" \
+        "general (FAKE TLS AUTO).bat" \
+        "general (FAKE TLS AUTO ALT2).bat"
+    do
+        grep -Fx "$s" "$list_file" >> "$test_list" 2>/dev/null || true
+    done
+
+    local results_file="${CACHE_DIR}/bench_results.txt"
+    : > "$results_file"
+
+    printf "${C_CYAN}Тестируемые цели (7 шт.): YT, YT-Img, Discord, DC-CDN, DC-Files, PortWatch(>=25KB), Ya.ru${C_RESET}\n"
+    printf "%-34s | %-6s | %s\n" "Стратегия" "Итог" "Детали"
+    printf -- "-----------------------------------+--------+--------------------------------------\n"
+
+    local strat ok detail
+    while IFS= read -r strat; do
+        [ -z "$strat" ] && continue
+        if ! convert_and_apply_bat "$strat" 1; then
+            printf "%-34s | ${C_RED}CRASH ${C_RESET} | nfqws2 не стартовал\n" "$strat"
+            printf "0|%s|CRASH\n" "$strat" >> "$results_file"
+            continue
+        fi
+        ok=0; detail=""
+        if test_one_url "https://www.youtube.com" 10000; then ok=$((ok+1)); detail="${detail}YT+ "; else detail="${detail}YT- "; fi
+        if test_one_url "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" 1000; then ok=$((ok+1)); detail="${detail}IMG+ "; else detail="${detail}IMG- "; fi
+        if test_one_url "https://discord.com" 10000; then ok=$((ok+1)); detail="${detail}DC+ "; else detail="${detail}DC- "; fi
+        if test_one_url "https://cdn.discordapp.com" 0; then ok=$((ok+1)); detail="${detail}CDN+ "; else detail="${detail}CDN- "; fi
+        if test_one_url "https://discord-attachments-uploads-prd.storage.googleapis.com" 0; then ok=$((ok+1)); detail="${detail}FIL+ "; else detail="${detail}FIL- "; fi
+        if test_one_url "https://portwatch-vi.xyz/" 25000; then ok=$((ok+1)); detail="${detail}PW+ "; else detail="${detail}PW- "; fi
+        if test_one_url "https://ya.ru" 0; then ok=$((ok+1)); detail="${detail}RU+"; else detail="${detail}RU-"; fi
+
+        if [ "$ok" -ge 6 ]; then
+            printf "%-34s | ${C_GREEN}%d / 7 ${C_RESET} | %s\n" "$strat" "$ok" "$detail"
+        elif [ "$ok" -ge 4 ]; then
+            printf "%-34s | ${C_YELLOW}%d / 7 ${C_RESET} | %s\n" "$strat" "$ok" "$detail"
+        else
+            printf "%-34s | ${C_RED}%d / 7 ${C_RESET} | %s\n" "$strat" "$ok" "$detail"
+        fi
+        printf "%d|%s|%s\n" "$ok" "$strat" "$detail" >> "$results_file"
+    done < "$test_list"
+
+    local sorted_file="${CACHE_DIR}/bench_sorted.txt"
+    sort -nr "$results_file" > "$sorted_file"
+    local best_score best_strat
+    best_score=$(head -n 1 "$sorted_file" | cut -d'|' -f1)
+    best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f2)
+
+    # If top-8 didn't reach 6/7, automatically test remaining strategies too
+    if [ "${best_score:-0}" -lt 6 ] 2>/dev/null; then
+        printf "\n${C_YELLOW}[*] В быстром наборе лучший результат %s/7 — допроверяю остальные стратегии...${C_RESET}\n" "${best_score:-0}"
+        while IFS= read -r strat; do
+            [ -z "$strat" ] && continue
+            grep -Fx "$strat" "$test_list" >/dev/null 2>&1 && continue
+            if ! convert_and_apply_bat "$strat" 1; then
+                printf "%-34s | ${C_RED}CRASH ${C_RESET} | nfqws2 не стартовал\n" "$strat"
+                continue
+            fi
+            ok=0; detail=""
+            if test_one_url "https://www.youtube.com" 10000; then ok=$((ok+1)); detail="${detail}YT+ "; else detail="${detail}YT- "; fi
+            if test_one_url "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" 1000; then ok=$((ok+1)); detail="${detail}IMG+ "; else detail="${detail}IMG- "; fi
+            if test_one_url "https://discord.com" 10000; then ok=$((ok+1)); detail="${detail}DC+ "; else detail="${detail}DC- "; fi
+            if test_one_url "https://cdn.discordapp.com" 0; then ok=$((ok+1)); detail="${detail}CDN+ "; else detail="${detail}CDN- "; fi
+            if test_one_url "https://discord-attachments-uploads-prd.storage.googleapis.com" 0; then ok=$((ok+1)); detail="${detail}FIL+ "; else detail="${detail}FIL- "; fi
+            if test_one_url "https://portwatch-vi.xyz/" 25000; then ok=$((ok+1)); detail="${detail}PW+ "; else detail="${detail}PW- "; fi
+            if test_one_url "https://ya.ru" 0; then ok=$((ok+1)); detail="${detail}RU+"; else detail="${detail}RU-"; fi
+            printf "%-34s | %d / 7  | %s\n" "$strat" "$ok" "$detail"
+            printf "%d|%s|%s\n" "$ok" "$strat" "$detail" >> "$results_file"
+            [ "$ok" -eq 7 ] && break
+        done < "$list_file"
+        sort -nr "$results_file" > "$sorted_file"
+        best_score=$(head -n 1 "$sorted_file" | cut -d'|' -f1)
+        best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f2)
+    fi
+
+    echo ""
+    if [ -n "$best_strat" ]; then
+        convert_and_apply_bat "$best_strat" 0
+        printf "\n${C_BOLD}${C_GREEN}=== АВТОНАСТРОЙКА ЗАВЕРШЕНА ===${C_RESET}\n"
+        printf "  zapret2:    %s\n" "$(get_zapret2_version)"
+        printf "  Стратегия:  %s (%s/7)\n" "$best_strat" "$best_score"
+        printf "  Offloading: %s\n" "$(get_flowoffload_status)"
+    else
+        printf "${C_RED}[!] Не удалось подобрать стратегию.${C_RESET}\n"
     fi
 }
 
@@ -1039,33 +1186,35 @@ show_menu() {
             "$GAME_FILTER_MODE" "$IPSET_MODE" "$YOUTUBE_WS_MODE" "$AUTO_TTL5"
         printf "${C_CYAN}--------------------------------------------------------${C_RESET}\n"
 
+        printf "  ${C_GREEN}1. Автоматическая настройка (установить/обновить + подобрать и поставить лучшую)${C_RESET}\n"
         if is_zapret2_installed; then
-            echo "  1. zapret2 [УСТАНОВЛЕН] — Обновить / Удалить"
+            echo "  2. zapret2 [УСТАНОВЛЕН] — Обновить / Удалить"
         else
-            echo "  1. Установить zapret2 (1andrevich/zapret2-openwrt)"
+            echo "  2. Установить zapret2 (1andrevich/zapret2-openwrt)"
         fi
-        echo "  2. Выбрать и поставить стратегию из Flowseal (GitHub)"
-        echo "  3. Тест стратегий на роутере (подобрать лучшую)"
-        echo "  4. Настроить Flow Offloading (hardware / software / none)"
-        echo "  5. Обновить листы, фейки (.bin) и Lua-скрипты Flowseal"
-        echo "  6. Настройки конвертера (GameFilter / IPSet / YT-WS / TTL5)"
-        echo "  7. Бэкап / Восстановление стратегии"
-        echo "  8. Перезапустить zapret2"
-        echo "  9. Установить / обновить команду 'z2flow' локально в /usr/bin/z2flow"
+        echo "  3. Выбрать и поставить стратегию из Flowseal (GitHub)"
+        echo "  4. Тест стратегий на роутере (подобрать лучшую)"
+        echo "  5. Настроить Flow Offloading (hardware / software / none)"
+        echo "  6. Обновить листы, фейки (.bin) и Lua-скрипты Flowseal"
+        echo "  7. Настройки конвертера (GameFilter / IPSet / YT-WS / TTL5)"
+        echo "  8. Бэкап / Восстановление стратегии"
+        echo "  9. Перезапустить zapret2"
+        echo " 10. Установить / обновить команду 'z2flow' локально в /usr/bin/z2flow"
         echo "  0. Выход"
         printf "${C_CYAN}========================================================${C_RESET}\n"
-        printf "Выберите пункт (0-9): "
+        printf "Выберите пункт (0-10): "
         ask_input choice
 
         case "$choice" in
-            1) menu_install_remove_zapret2; pause ;;
-            2) menu_select_strategy; pause ;;
-            3) menu_benchmark; pause ;;
-            4) menu_flow_offloading; pause ;;
-            5) clear_screen; update_flowseal_assets; pause ;;
-            6) menu_settings ;;
-            7) menu_backup_restore; pause ;;
-            8)
+            1) auto_setup_all; pause ;;
+            2) menu_install_remove_zapret2; pause ;;
+            3) menu_select_strategy; pause ;;
+            4) menu_benchmark; pause ;;
+            5) menu_flow_offloading; pause ;;
+            6) clear_screen; update_flowseal_assets; pause ;;
+            7) menu_settings ;;
+            8) menu_backup_restore; pause ;;
+            9)
                 clear_screen
                 if is_zapret2_installed; then
                     /opt/zapret2/sync_config.sh >/dev/null 2>&1
@@ -1074,7 +1223,7 @@ show_menu() {
                 fi
                 pause
                 ;;
-            9)
+            10)
                 clear_screen
                 printf "${C_CYAN}[*] Устанавливаю z2flow в /usr/bin/z2flow с GitHub...${C_RESET}\n"
                 if http_get "$Z2FLOW_SELF_URL" "/usr/bin/z2flow.tmp"; then
@@ -1099,6 +1248,7 @@ init_dirs
 load_settings
 
 case "${1:-}" in
+    --auto)          auto_setup_all ;;
     --update-assets) update_flowseal_assets ;;
     --list)          fetch_strategy_list && cat "${CACHE_DIR}/strategies.list" ;;
     --apply)         ensure_assets_present && convert_and_apply_bat "${2:-}" 0 ;;
