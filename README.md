@@ -1,4 +1,4 @@
-# z2flow v2.1 — Flowseal → OpenWrt zapret2 Manager
+# z2flow v2.2 — Flowseal → OpenWrt zapret2 Manager
 
 Интерактивный консольный менеджер и конвертер стратегий из [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) для роутеров OpenWrt на базе [1andrevich/zapret2-openwrt](https://github.com/1andrevich/zapret2-openwrt) (`nfqws2`).
 
@@ -30,7 +30,7 @@ z2flow
 
 ---
 
-## Возможности v2.1
+## Возможности v2.2
 
 - **Автоматическая настройка в 1 клик (пункт 1):**
   - сама устанавливает последний релиз `1andrevich/zapret2-openwrt` (или обновляет при выходе новой версии);
@@ -38,9 +38,10 @@ z2flow
   - включает правильный `Flow Offloading` (`hardware` внутри `zapret2`, глобальный в `fw4` отключает);
   - тестирует стратегии (включая зарубежные серверы **FACEIT CS2**) и автоматически применяет самую результативную и быструю.
 - **Тест и автоподбор под зарубежные серверы FACEIT CS2 (пункт 5, в Game Filter и `--faceit`):**
-  - проверяет все 7 узлов, необходимых для пинга на `faceit.com/ru/matchmaking` и подключения к матчам в Европе: `FACEIT Matchmaking`, `FACEIT Anti-Cheat WS` (`ac-client-ws.faceit.com`), `Hiperz High-Port TCP (:8443)`, узлы в Германии (Falkenstein/Nuremberg Hetzner), Нидерландах/Финляндии и реальный **UDP STUN (`3478/19302`)**;
-  - автоматически сравнивает режимы `Game Filter` (`tcp`, `faceit-cs2` с UDP-портами CS2/STUN `3478,27000-27250`, `disabled`, `all`) и тихо применяет самый быстрый;
-  - домены `faceit.com`, `faceit-cdn.net`, `playfaceit.com`, `hiperz.com` автоматически включены в обход.
+  - проверяет все **12 реальных пинг-маяков `*.eu.ping.faceit.com`** (`finland`, `germany-1`, `germany-2`, `sweden`, `netherlands`, `france`, `uk`, `kazakhstan`, `moscow`, `yekaterinburg`, `novosibirsk`, `vladivostok`), а также `FACEIT Anti-Cheat WS`, `Hiperz :8443` и реальный **UDP STUN (`3478/19302`)**;
+  - включает **фикс браузерного пинга FACEIT (`QUIC UDP/443 reject`)**: серверы `*.eu.ping.faceit.com` отдают `Alt-Svc: h3=":443"`, из-за чего браузер переключает замер пинга на `UDP 443 (QUIC)` и виснет на Финляндии и Германии-2; роутер мгновенно (`< 1 мс`) отвечает `ICMP Port Unreachable` на `UDP 443` для маяков FACEIT, переводя браузер на быстрый `TCP/HTTP2`, а для TCP/TLS применяет чистый профиль без `seqovl`-ретрансмитов;
+  - умеет отличать **DPI-блокировку** от **IP-блокировки провайдером на уровне `TCP SYN`** (например, OVH `135.125.*` на `germany-1`);
+  - автоматически сравнивает режимы `Game Filter` (`tcp`, `faceit-cs2` с UDP-портами CS2/STUN `3478,27000-27250`, `disabled`, `all`) и тихо применяет самый быстрый.
 - **Тихое автоприменение всех настроек:**
   - после смены `Game Filter`, `IPSet Filter`, `YouTube WS`, `TTL` или своих доменов `z2flow` сразу в фоне пересобирает конфиг и тихо перезапускает `zapret2`.
 - **Умный тест стратегий (9 целей + тай-брейк по скорости в мс):**

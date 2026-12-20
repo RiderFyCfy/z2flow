@@ -4,7 +4,7 @@
 
 set -u
 
-Z2FLOW_VERSION="2.1"
+Z2FLOW_VERSION="2.2"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 
 FLOWSEAL_REPO="Flowseal/zapret-discord-youtube"
@@ -42,6 +42,7 @@ GAME_FILTER_MODE="tcp"        # disabled | tcp | faceit-cs2 | udp | all
 GAME_TCP_RANGE="1024-65535"
 GAME_UDP_RANGE="1024-65535"
 FACEIT_UDP_RANGE="3478,27000-27250"
+FACEIT_NOQUIC="1"             # 1 = reject UDP 443 QUIC to *.ping.faceit.com so browser uses fast TCP/H2
 IPSET_MODE="any"              # any | loaded | none
 YOUTUBE_WS_MODE="ws-disorder" # disabled | ws-disorder | ws-disorder2 | ws-fake
 TTL_MODE="ttl5"               # ttl5 | autottl | custom | off
@@ -127,6 +128,7 @@ IPSET_MODE='${IPSET_MODE}'
 YOUTUBE_WS_MODE='${YOUTUBE_WS_MODE}'
 TTL_MODE='${TTL_MODE}'
 TTL_CUSTOM='${TTL_CUSTOM}'
+FACEIT_NOQUIC='${FACEIT_NOQUIC}'
 ACTIVE_STRATEGY='${ACTIVE_STRATEGY}'
 EOF
 }
@@ -412,6 +414,8 @@ remove_zapret2() {
     else
         opkg remove luci-app-zapret2 zapret2 2>&1 || true
     fi
+    nft delete table inet z2flow_faceit 2>/dev/null || true
+    rm -f /usr/share/nftables.d/ruleset-post/30-z2flow-faceit.nft 2>/dev/null || true
     ACTIVE_STRATEGY=""
     save_settings
     printf "${C_GREEN}[OK] zapret2 удалён.${C_RESET}\n"
@@ -530,19 +534,66 @@ EOF
     printf "${C_GREEN}[OK] Все стратегии, листы, фейки и Lua-скрипты синхронизированы!${C_RESET}\n"
 }
 
+FACEIT_PING_HOSTS="finland.eu.ping.faceit.com germany-2.eu.ping.faceit.com germany-1.eu.ping.faceit.com sweden.eu.ping.faceit.com netherlands.eu.ping.faceit.com france.eu.ping.faceit.com uk.eu.ping.faceit.com kazakhstan.eu.ping.faceit.com moscow.eu.ping.faceit.com yekaterinburg.eu.ping.faceit.com novosibirsk.eu.ping.faceit.com vladivostok.eu.ping.faceit.com"
+
+apply_faceit_quic_fix() {
+    # Caddy on *.eu.ping.faceit.com sends Alt-Svc: h3=":443", causing Chrome/Edge to switch
+    # ping probes to UDP 443 QUIC, which silently times out on Finland & Germany-2!
+    # Rejecting UDP 443 with ICMP port-unreachable makes browsers instantly (<1ms) use fast TCP HTTP/2.
+    local nft_persist="/usr/share/nftables.d/ruleset-post/30-z2flow-faceit.nft"
+    nft delete table inet z2flow_faceit 2>/dev/null || true
+    if [ "${FACEIT_NOQUIC:-1}" != "1" ]; then
+        rm -f "$nft_persist" 2>/dev/null || true
+        return 0
+    fi
+    command -v nft >/dev/null 2>&1 || return 0
+
+    local ips="" h ip
+    for h in $FACEIT_PING_HOSTS; do
+        ip=$(nslookup "$h" 2>/dev/null | awk '/^Address/ && NR>2 && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {print $2; exit}')
+        if [ -n "$ip" ]; then
+            case ",$ips," in
+                *,"$ip",*) ;;
+                *) [ -z "$ips" ] && ips="$ip" || ips="${ips}, ${ip}" ;;
+            esac
+        fi
+    done
+    [ -n "$ips" ] || return 0
+
+    mkdir -p /usr/share/nftables.d/ruleset-post 2>/dev/null || true
+    cat > "$nft_persist" <<EOF
+table inet z2flow_faceit {
+	set ping_beacons {
+		type ipv4_addr
+		elements = { ${ips} }
+	}
+	chain forward {
+		type filter hook forward priority filter - 5; policy accept;
+		ip daddr @ping_beacons udp dport 443 counter reject with icmpx type port-unreachable comment "z2flow: instant TCP/H2 fallback for FACEIT ping"
+	}
+	chain output {
+		type filter hook output priority filter - 5; policy accept;
+		ip daddr @ping_beacons udp dport 443 counter reject with icmpx type port-unreachable comment "z2flow: instant TCP/H2 fallback for FACEIT ping"
+	}
+}
+EOF
+    nft -f "$nft_persist" 2>/dev/null || true
+}
+
 ensure_user_lists() {
     mkdir -p "$Z2_LISTS"
     if [ ! -f "${Z2_LISTS}/list-general-user.txt" ]; then
         cat > "${Z2_LISTS}/list-general-user.txt" <<'EOF'
-faceit.com
 faceit-cdn.net
 playfaceit.com
 hiperz.com
 EOF
     else
-        # Ensure FACEIT/Hiperz domains are present unless user explicitly added them to list-exclude-user.txt
+        # Remove bare faceit.com if auto-added earlier so *.eu.ping.faceit.com uses our dedicated clean Faceit_Ping_Safe profile (no seqovl!)
+        grep -Fxv "faceit.com" "${Z2_LISTS}/list-general-user.txt" > "${Z2_LISTS}/list-general-user.txt.tmp" 2>/dev/null || true
+        [ -s "${Z2_LISTS}/list-general-user.txt.tmp" ] && mv -f "${Z2_LISTS}/list-general-user.txt.tmp" "${Z2_LISTS}/list-general-user.txt" || rm -f "${Z2_LISTS}/list-general-user.txt.tmp"
         local d
-        for d in faceit.com faceit-cdn.net playfaceit.com hiperz.com; do
+        for d in faceit-cdn.net playfaceit.com hiperz.com; do
             if ! grep -Fx "$d" "${Z2_LISTS}/list-general-user.txt" >/dev/null 2>&1 && \
                ! grep -Fx "$d" "${Z2_LISTS}/list-exclude-user.txt" >/dev/null 2>&1; then
                 printf "%s\n" "$d" >> "${Z2_LISTS}/list-general-user.txt"
@@ -558,6 +609,7 @@ silent_reapply_zapret2() {
     save_settings
     apply_ipset_mode_file
     is_zapret2_installed || return 0
+    apply_faceit_quic_fix
 
     local sdir
     sdir=$(strat_dir)
@@ -791,6 +843,17 @@ ${yws_fixer}
         if ($0 == "") next
 
         if ($0 == "%YoutubeWSProfile%") {
+            # Dedicated clean zero-seqovl profile for *.ping.faceit.com so 12 parallel browser ping fetches never hit seqovl retransmissions or QUIC fake stalls
+            print "--name=Faceit_Ping_Safe"
+            print "--filter-tcp=443"
+            print "--hostlist-domains=ping.faceit.com"
+            print "--payload=tls_client_hello"
+            print "--lua-desync=multisplit:pos=1,midsld"
+            print "--new"
+            print "--name=Faceit_Ping_QuicSkip"
+            print "--filter-udp=443"
+            print "--hostlist-domains=ping.faceit.com"
+            print "--new"
             if (yws_profile != "") print yws_profile
             proto = "tcp"
             next
@@ -918,6 +981,7 @@ EOF
     /opt/zapret2/sync_config.sh >/dev/null 2>&1
     /etc/init.d/zapret2 enable >/dev/null 2>&1 || true
     /etc/init.d/zapret2 restart >/dev/null 2>&1
+    apply_faceit_quic_fix
     sleep 1
 
     if is_zapret2_running; then
@@ -1075,13 +1139,14 @@ eval_one_strategy() {
         detail="${detail}PW- "; total_ms=$((total_ms + 4000))
     fi
 
-    # Foreign FACEIT CS2 check: EU Germany Hetzner + Hiperz :8443 high-port + Anti-Cheat WS
+    # Foreign FACEIT CS2 check: real Finland + Germany-2 + Sweden ping.faceit.com beacons + Hiperz :8443
     local fc_ms=0
-    if test_one_url "https://fsn1-speed.hetzner.com/" 100; then
-        fc_ms=$((fc_ms + LAST_TEST_MS))
+    if test_one_url "https://finland.eu.ping.faceit.com/?z2" 0 && \
+       test_one_url "https://germany-2.eu.ping.faceit.com/?z2" 0 && \
+       test_one_url "https://sweden.eu.ping.faceit.com/?z2" 0; then
+        fc_ms="$LAST_TEST_MS"
         if test_one_url "https://www.hiperz.com:8443/" 0; then
-            fc_ms=$((fc_ms + LAST_TEST_MS))
-            ok=$((ok+1)); detail="${detail}FC+ "; total_ms=$((total_ms + fc_ms / 2))
+            ok=$((ok+1)); detail="${detail}FC+ "; total_ms=$((total_ms + fc_ms))
         else
             detail="${detail}FC- "; total_ms=$((total_ms + 4000))
         fi
@@ -1117,84 +1182,73 @@ print_bench_header() {
 }
 
 run_faceit_cs2_check() {
-    # $1 = quiet (1 = return score|ms line only, 0 = print detailed table)
+    # $1 = quiet (1 = return score|ms line only, 0 = print detailed table of real *.eu.ping.faceit.com beacons)
     local quiet="${1:-0}"
-    local ok=0 total_ms=0
+    local ok=0 total_ms=0 ip_blocked=0
 
-    [ "$quiet" = "0" ] && printf "Узел / Протокол FACEIT CS2                   | Статус | Отклик\n"
-    [ "$quiet" = "0" ] && printf -- "---------------------------------------------+--------+---------\n"
+    [ "$quiet" = "0" ] && printf "Маяк / Узел FACEIT CS2 (eu.ping.faceit.com)  | Статус | Отклик / Диагноз\n"
+    [ "$quiet" = "0" ] && printf -- "---------------------------------------------+--------+---------------------------\n"
 
-    # 1. FACEIT Matchmaking & API
-    if test_one_url "https://www.faceit.com/ru/matchmaking" 100; then
+    local entry label host ip
+    for entry in \
+        "Finland (finland.eu.ping.faceit.com)|finland.eu.ping.faceit.com" \
+        "Germany-2 (germany-2.eu.ping.faceit.com)|germany-2.eu.ping.faceit.com" \
+        "Germany-1 (germany-1.eu.ping.faceit.com)|germany-1.eu.ping.faceit.com" \
+        "Sweden (sweden.eu.ping.faceit.com)|sweden.eu.ping.faceit.com" \
+        "Netherlands (netherlands.eu.ping.faceit.com)|netherlands.eu.ping.faceit.com" \
+        "France (france.eu.ping.faceit.com)|france.eu.ping.faceit.com" \
+        "UK (uk.eu.ping.faceit.com)|uk.eu.ping.faceit.com" \
+        "Kazakhstan (kazakhstan.eu.ping.faceit.com)|kazakhstan.eu.ping.faceit.com" \
+        "Moscow (moscow.eu.ping.faceit.com)|moscow.eu.ping.faceit.com" \
+        "Yekaterinburg (yekaterinburg.eu.ping)|yekaterinburg.eu.ping.faceit.com" \
+        "Novosibirsk (novosibirsk.eu.ping)|novosibirsk.eu.ping.faceit.com" \
+        "Vladivostok (vladivostok.eu.ping)|vladivostok.eu.ping.faceit.com"
+    do
+        label="${entry%%|*}"
+        host="${entry#*|}"
+        if test_one_url "https://${host}/?1797807478" 0; then
+            ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
+            [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс (TCP/H2)\n" "$label" "$LAST_TEST_MS"
+        else
+            ip=$(nslookup "$host" 2>/dev/null | awk '/^Address/ && NR>2 && $2 ~ /^[0-9]+\./ {print $2; exit}')
+            # Distinguish ISP TCP-SYN IP blackhole (e.g. OVH 135.125.*) from DPI TLS block
+            if [ -n "$ip" ] && ! nc -w 2 "$ip" 443 </dev/null >/dev/null 2>&1; then
+                ip_blocked=$((ip_blocked+1))
+                [ "$quiet" = "0" ] && printf "%-44s | ${C_YELLOW}IP-BLK${C_RESET} | блок TCP SYN провайдером (%s)\n" "$label" "$ip"
+            else
+                total_ms=$((total_ms + 3000))
+                [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | блок TLS/DPI (%s)\n" "$label" "${ip:-нет DNS}"
+            fi
+        fi
+    done
+
+    # Also check Anti-Cheat WS + Hiperz High-Port (:8443) + UDP STUN
+    if test_one_url "https://ac-client-ws.faceit.com/" 0 && test_one_url "https://www.hiperz.com:8443/" 0; then
         ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "1. FACEIT Matchmaking (www.faceit.com)" "$LAST_TEST_MS"
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс (AC + :8443)\n" "FACEIT Anti-Cheat WS + Hiperz :8443" "$LAST_TEST_MS"
     else
-        total_ms=$((total_ms + 4000))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "1. FACEIT Matchmaking (www.faceit.com)"
+        total_ms=$((total_ms + 3000))
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут AC/:8443\n" "FACEIT Anti-Cheat WS + Hiperz :8443"
     fi
 
-    # 2. FACEIT Anti-Cheat WebSocket endpoint
-    if test_one_url "https://ac-client-ws.faceit.com/" 0; then
-        ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "2. FACEIT Anti-Cheat WS (ac-client-ws)" "$LAST_TEST_MS"
-    else
-        total_ms=$((total_ms + 4000))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "2. FACEIT Anti-Cheat WS (ac-client-ws)"
-    fi
-
-    # 3. Hiperz High-Port TCP (1024-65535 GameFilter TCP check)
-    if test_one_url "https://www.hiperz.com:8443/" 0; then
-        ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "3. Hiperz High-Port TCP (:8443 GameFilter)" "$LAST_TEST_MS"
-    else
-        total_ms=$((total_ms + 4000))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "3. Hiperz High-Port TCP (:8443 GameFilter)"
-    fi
-
-    # 4. EU Germany #1 (Hetzner Falkenstein - blocked by TSPU without zapret2!)
-    if test_one_url "https://fsn1-speed.hetzner.com/" 100; then
-        ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "4. EU Germany #1 (Falkenstein Hetzner)" "$LAST_TEST_MS"
-    else
-        total_ms=$((total_ms + 4000))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "4. EU Germany #1 (Falkenstein Hetzner)"
-    fi
-
-    # 5. EU Germany #2 (Hetzner Nuremberg)
-    if test_one_url "https://nbg1-speed.hetzner.com/" 100; then
-        ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "5. EU Germany #2 (Nuremberg Hetzner)" "$LAST_TEST_MS"
-    else
-        total_ms=$((total_ms + 4000))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "5. EU Germany #2 (Nuremberg Hetzner)"
-    fi
-
-    # 6. EU Netherlands & Finland (Amsterdam Leaseweb / Helsinki GCP)
-    if test_one_url "https://mirror.nl.leaseweb.net/" 100 || test_one_url "https://europe-north1-5tkroniexa-lz.a.run.app/api/ping" 0; then
-        ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "6. EU Netherlands / Finland (NL/FI Nodes)" "$LAST_TEST_MS"
-    else
-        total_ms=$((total_ms + 4000))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "6. EU Netherlands / Finland (NL/FI Nodes)"
-    fi
-
-    # 7. WebRTC / STUN UDP (browser matchmaking ping & UDP NAT check)
     if test_udp_stun; then
         ok=$((ok+1)); total_ms=$((total_ms + LAST_TEST_MS))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} |  UDP OK\n" "7. WebRTC STUN UDP (3478/19302 браузер-пинг)"
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_GREEN}  OK  ${C_RESET} |  UDP OK\n" "WebRTC STUN UDP (3478/19302)"
     else
         total_ms=$((total_ms + 2000))
-        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | UDP блок\n" "7. WebRTC STUN UDP (3478/19302 браузер-пинг)"
+        [ "$quiet" = "0" ] && printf "%-44s | ${C_RED} FAIL ${C_RESET} | UDP блок\n" "WebRTC STUN UDP (3478/19302)"
     fi
 
+    local max_avail=$((14 - ip_blocked))
     if [ "$quiet" = "0" ]; then
         echo ""
-        if [ "$ok" -eq 7 ]; then
-            printf "${C_GREEN}Итог FACEIT CS2: %d / 7 (все зарубежные узлы и UDP STUN доступны!)${C_RESET}\n" "$ok"
-        elif [ "$ok" -ge 5 ]; then
-            printf "${C_YELLOW}Итог FACEIT CS2: %d / 7 (частично работает — запустите автоподбор ниже)${C_RESET}\n" "$ok"
-        else
-            printf "${C_RED}Итог FACEIT CS2: %d / 7 (зарубежные узлы блокируются — нужен автоподбор + IPSet=any)${C_RESET}\n" "$ok"
+        printf "${C_GREEN}Доступно узлов FACEIT CS2: %d / %d${C_RESET}" "$ok" "$max_avail"
+        if [ "$ip_blocked" -gt 0 ]; then
+            printf " ${C_YELLOW}(+ %d узел заблокирован провайдером по IP на уровне TCP SYN, zapret это не обходит)${C_RESET}" "$ip_blocked"
+        fi
+        printf "\n"
+        if nft list table inet z2flow_faceit >/dev/null 2>&1; then
+            printf "${C_CYAN}Фикс браузерного пинга (QUIC UDP/443 reject -> мгновенный TCP/H2): АКТИВЕН${C_RESET}\n"
         fi
     else
         printf "%d|%d\n" "$ok" "$total_ms"
@@ -1213,13 +1267,14 @@ menu_faceit_cs2() {
     while true; do
         clear_screen
         printf "${C_BOLD}${C_CYAN}=== FACEIT CS2 (ЗАРУБЕЖНЫЕ СЕРВЕРА) — ТЕСТ И НАСТРОЙКА ===${C_RESET}\n"
-        printf "  Стратегия: ${C_CYAN}%s${C_RESET} | GameFilter: ${C_CYAN}%s${C_RESET} | IPSet: ${C_CYAN}%s${C_RESET}\n\n" \
-            "$(get_current_strategy)" "$GAME_FILTER_MODE" "$IPSET_MODE"
+        printf "  Стратегия: ${C_CYAN}%s${C_RESET} | GameFilter: ${C_CYAN}%s${C_RESET} | IPSet: ${C_CYAN}%s${C_RESET} | QUIC-фикс: ${C_CYAN}%s${C_RESET}\n\n" \
+            "$(get_current_strategy)" "$GAME_FILTER_MODE" "$IPSET_MODE" "$([ "${FACEIT_NOQUIC:-1}" = "1" ] && echo ON || echo OFF)"
 
-        echo "  1. Запустить тест FACEIT CS2 (проверка EU-серверов, Hiperz, Anti-Cheat и UDP STUN)"
+        echo "  1. Запустить тест всех 12 маяков FACEIT CS2 (*.eu.ping.faceit.com + AC + STUN)"
         echo "  2. Автоподбор лучшего режима Game Filter под FACEIT CS2 (и тихое применение)"
-        echo "  3. Включить пресет FACEIT CS2: GameFilter=tcp + IPSet=any       (рекомендуется)"
-        echo "  4. Включить пресет FACEIT CS2 + UDP порты CS2/STUN (faceit-cs2) (если блок UDP)"
+        echo "  3. Включить пресет FACEIT CS2: GameFilter=tcp + IPSet=any + QUIC-фикс (рекомендуется)"
+        echo "  4. Включить пресет FACEIT CS2 + UDP порты CS2/STUN (faceit-cs2)"
+        echo "  5. Переключить QUIC-фикс для *.ping.faceit.com (мгновенный откат браузера на TCP/H2)"
         echo "  0. Назад"
         printf "\nВыбор: "
         ask_input fch
@@ -1256,7 +1311,7 @@ menu_faceit_cs2() {
                     res=$(run_faceit_cs2_check 1)
                     sc=$(printf "%s" "$res" | cut -d'|' -f1)
                     ms=$(printf "%s" "$res" | cut -d'|' -f2)
-                    printf "%-22s |  %s / 7 | %s мс\n" "$m (IPSet=any)" "$sc" "$ms"
+                    printf "%-22s |  %2s    | %s мс\n" "$m (IPSet=any)" "$sc" "$ms"
                     if [ "$sc" -gt "$best_sc" ] || { [ "$sc" -eq "$best_sc" ] && [ "$ms" -lt "$best_ms" ]; }; then
                         best_sc="$sc"
                         best_ms="$ms"
@@ -1269,11 +1324,11 @@ menu_faceit_cs2() {
                     GAME_FILTER_MODE="$best_m"
                     IPSET_MODE="any"
                     silent_reapply_zapret2
-                    printf "${C_GREEN}[OK] Применён лучший режим для FACEIT CS2: GameFilter=%s, IPSet=any (%s/7, %s мс)${C_RESET}\n" \
+                    printf "${C_GREEN}[OK] Применён лучший режим для FACEIT CS2: GameFilter=%s, IPSet=any (%s узлов, %s мс)${C_RESET}\n" \
                         "$best_m" "$best_sc" "$best_ms"
-                    if [ "$best_sc" -lt 6 ]; then
-                        printf "${C_YELLOW}[!] Текущая стратегия (%s) набрала %s/7 — рекомендуем также запустить п.1 (Автонастройка стратегий).${C_RESET}\n" \
-                            "$ACTIVE_STRATEGY" "$best_sc"
+                    if [ "$best_sc" -lt 10 ]; then
+                        printf "${C_YELLOW}[!] Текущая стратегия (%s) открыла мало узлов — запустите п.1 (Автонастройка стратегий).${C_RESET}\n" \
+                            "$ACTIVE_STRATEGY"
                     fi
                 else
                     GAME_FILTER_MODE="$orig_gf"
@@ -1286,15 +1341,23 @@ menu_faceit_cs2() {
             3)
                 GAME_FILTER_MODE="tcp"
                 IPSET_MODE="any"
+                FACEIT_NOQUIC="1"
                 silent_reapply_zapret2
-                printf "\n${C_GREEN}[OK] Включено: GameFilter=tcp, IPSet=any (zapret2 тихо перезапущен).${C_RESET}\n"
+                printf "\n${C_GREEN}[OK] Включено: GameFilter=tcp, IPSet=any, QUIC-фикс=ON (zapret2 тихо перезапущен).${C_RESET}\n"
                 sleep 1
                 ;;
             4)
                 GAME_FILTER_MODE="faceit-cs2"
                 IPSET_MODE="any"
+                FACEIT_NOQUIC="1"
                 silent_reapply_zapret2
-                printf "\n${C_GREEN}[OK] Включено: GameFilter=faceit-cs2 (TCP + UDP 3478,27000-27250), IPSet=any (zapret2 тихо перезапущен).${C_RESET}\n"
+                printf "\n${C_GREEN}[OK] Включено: GameFilter=faceit-cs2 (TCP + UDP 3478,27000-27250), IPSet=any.${C_RESET}\n"
+                sleep 1
+                ;;
+            5)
+                if [ "${FACEIT_NOQUIC:-1}" = "1" ]; then FACEIT_NOQUIC="0"; else FACEIT_NOQUIC="1"; fi
+                silent_reapply_zapret2
+                printf "\n${C_GREEN}[OK] QUIC-фикс FACEIT переключён в %s.${C_RESET}\n" "$([ "$FACEIT_NOQUIC" = "1" ] && echo ON || echo OFF)"
                 sleep 1
                 ;;
             *)
