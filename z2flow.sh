@@ -43,7 +43,7 @@ GAME_TCP_RANGE="1024-65535"
 GAME_UDP_RANGE="1024-65535"
 GAME_UDP_STRATEGY="stun_d2"   # stun_d2 (stun.bin + -d2) | flowseal (default .bat)
 IPSET_MODE="any"              # any | loaded | none
-YOUTUBE_WS_MODE="ws-disorder" # disabled | ws-disorder | ws-disorder2 | ws-fake
+YOUTUBE_WS_MODE="hostfakesplit" # disabled | hostfakesplit | ws-disorder | ws-disorder2 | ws-fake
 TTL_MODE="ttl5"               # ttl5 | autottl | custom | off
 TTL_CUSTOM="5"
 ACTIVE_STRATEGY=""
@@ -689,6 +689,16 @@ convert_and_apply_bat() {
     fi
 
     case "$YOUTUBE_WS_MODE" in
+        hostfakesplit)
+            # Hits TSPU at hop 2 and expires before reaching either 3-hop local GGC or remote Google CDN (fixes Shorts, TV, all *.googlevideo.com)
+            yws_opts=""
+            yws_profile="--name=Googlevideo_HFS
+--filter-tcp=443
+--hostlist-domains=googlevideo.com
+--payload=tls_client_hello
+--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=4
+--new"
+            ;;
         ws-disorder)
             yws_opts="--ipcache-hostname=1
 ${yws_opts}--lua-init=@${Z2_LUA}/wssize-retry.lua"
@@ -2017,14 +2027,15 @@ menu_settings() {
                 esac
                 ;;
             4)
-                echo "  Выберите YouTube WS: 1) ws-disorder  2) ws-disorder2  3) ws-fake  4) disabled"
+                echo "  Выберите YouTube/Googlevideo: 1) hostfakesplit (лучший для Shorts/TV)  2) ws-disorder  3) ws-disorder2  4) ws-fake  5) disabled"
                 printf "  Выбор: "
                 ask_input yw
                 case "$yw" in
-                    1) YOUTUBE_WS_MODE="ws-disorder"; silent_reapply_zapret2 ;;
-                    2) YOUTUBE_WS_MODE="ws-disorder2"; silent_reapply_zapret2 ;;
-                    3) YOUTUBE_WS_MODE="ws-fake"; silent_reapply_zapret2 ;;
-                    4) YOUTUBE_WS_MODE="disabled"; silent_reapply_zapret2 ;;
+                    1) YOUTUBE_WS_MODE="hostfakesplit"; silent_reapply_zapret2 ;;
+                    2) YOUTUBE_WS_MODE="ws-disorder"; silent_reapply_zapret2 ;;
+                    3) YOUTUBE_WS_MODE="ws-disorder2"; silent_reapply_zapret2 ;;
+                    4) YOUTUBE_WS_MODE="ws-fake"; silent_reapply_zapret2 ;;
+                    5) YOUTUBE_WS_MODE="disabled"; silent_reapply_zapret2 ;;
                 esac
                 ;;
             5)
