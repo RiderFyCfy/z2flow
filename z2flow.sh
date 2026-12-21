@@ -1,10 +1,10 @@
 #!/bin/sh
-# z2flow v2.4 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Converter
+# z2flow v2.5 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
 # Works on OpenWrt BusyBox ash (apk & opkg), zero GitHub API rate-limit issues, no Python/jq required.
 
 set -u
 
-Z2FLOW_VERSION="2.4"
+Z2FLOW_VERSION="2.5"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 
 FLOWSEAL_REPO="Flowseal/zapret-discord-youtube"
@@ -28,6 +28,7 @@ CACHE_DIR="/tmp/z2flow_cache"
 STRAT_CACHE_FLASH="${STATE_DIR}/strategies"
 STRAT_CACHE_RAM="${CACHE_DIR}/strategies"
 BACKUP_DIR="/root/z2flow_backups"
+HYBRID_STRAT_NAME="custom (HYBRID BEST).bat"
 
 # Colors
 C_RESET="\033[0m"
@@ -57,7 +58,6 @@ clear_screen() {
 }
 
 ask_input() {
-    # Reads from /dev/tty so interactive menu works even via `wget -qO- ... | sh`
     local _val=""
     if [ -r /dev/tty ]; then
         IFS= read -r _val </dev/tty || true
@@ -172,7 +172,7 @@ get_zapret2_version() {
     pm=$(pkg_mgr)
     if [ "$pm" = "apk" ]; then
         ver=$(apk list -I zapret2 2>/dev/null | head -n 1 | awk '{print $1}')
-    elif [ "$pm" = "opkg" ]; then
+    elif command -v opkg >/dev/null 2>&1; then
         ver=$(opkg list-installed zapret2 2>/dev/null | head -n 1)
     fi
     [ -n "$ver" ] && echo "$ver" || echo "установлен"
@@ -261,7 +261,6 @@ resolve_ipv4() {
 }
 
 restore_zapret2_uci() {
-    # $1 = saved_uci_path, $2 = was_running (1/0, defaults to 1)
     local saved_uci="$1" was_running="${2:-1}"
     if [ -f "$saved_uci" ]; then
         cp -f "$saved_uci" "$Z2_UCI"
@@ -276,7 +275,6 @@ restore_zapret2_uci() {
 }
 
 apply_flow_offloading() {
-    # $1 = mode (hardware | software | none), $2 = restart_zapret2 (1/0, default 1)
     local mode="$1" do_restart="${2:-1}"
     uci set firewall.@defaults[0].flow_offloading='0'
     uci set firewall.@defaults[0].flow_offloading_hw='0'
@@ -294,16 +292,12 @@ apply_flow_offloading() {
 }
 
 require_zapret2_installed() {
-    if is_zapret2_installed; then
-        return 0
-    fi
+    is_zapret2_installed && return 0
     printf "${C_YELLOW}[!] Пакет zapret2 ещё не установлен.${C_RESET}\n"
     printf "Установить последнюю версию 1andrevich/zapret2-openwrt сейчас? [Y/n]: "
     local yn=""
     ask_input yn
-    if is_no "$yn"; then
-        return 1
-    fi
+    is_no "$yn" && return 1
     install_zapret2_latest
 }
 
@@ -323,7 +317,7 @@ get_latest_zapret2_tag() {
 }
 
 # ==============================================================================
-# CONFLICT & HEALTH DIAGNOSTICS (FakeIP, fw4 offload, flash space, rivals)
+# CONFLICT & HEALTH DIAGNOSTICS
 # ==============================================================================
 check_fakeip_conflict() {
     local ip1 ip2
@@ -416,7 +410,7 @@ run_diagnostics() {
 }
 
 # ==============================================================================
-# INSTALL / REMOVE zapret2 (1andrevich/zapret2-openwrt)
+# INSTALL / REMOVE zapret2
 # ==============================================================================
 install_zapret2_latest() {
     local pm arch ext tag z2_pkg luci_pkg url_base
@@ -514,13 +508,26 @@ menu_install_remove_zapret2() {
 }
 
 # ==============================================================================
-# TARBALL BUNDLE SYNC (0 GITHUB API CALLS — FAST & RATE-LIMIT FREE)
+# USER LISTS, CONFLICT RESOLUTION & TARBALL SYNC
 # ==============================================================================
 ensure_user_lists() {
     mkdir -p "$Z2_LISTS"
-    [ -f "${Z2_LISTS}/list-general-user.txt" ] || printf "domain.example.abc\n" > "${Z2_LISTS}/list-general-user.txt"
-    [ -f "${Z2_LISTS}/list-exclude-user.txt" ] || printf "domain.example.abc\n" > "${Z2_LISTS}/list-exclude-user.txt"
-    [ -f "${Z2_LISTS}/ipset-exclude-user.txt" ] || printf "203.0.113.113/32\n" > "${Z2_LISTS}/ipset-exclude-user.txt"
+    [ -f "${Z2_LISTS}/list-general-user.txt" ]  || printf "domain.example.abc\n" > "${Z2_LISTS}/list-general-user.txt"
+    [ -f "${Z2_LISTS}/ipset-general-user.txt" ] || printf "203.0.113.113/32\n"   > "${Z2_LISTS}/ipset-general-user.txt"
+    [ -f "${Z2_LISTS}/list-exclude-user.txt" ]  || printf "domain.example.abc\n" > "${Z2_LISTS}/list-exclude-user.txt"
+    [ -f "${Z2_LISTS}/ipset-exclude-user.txt" ] || printf "203.0.113.113/32\n"   > "${Z2_LISTS}/ipset-exclude-user.txt"
+}
+
+list_has_real_entries() {
+    # $1 = file, $2 = placeholder
+    local file="$1" ph="$2"
+    [ -f "$file" ] || return 1
+    awk -v ph="$ph" '
+        /^[ \t]*$/ || /^[ \t]*#/ { next }
+        $0 == ph { next }
+        { found = 1; exit }
+        END { exit(found ? 0 : 1) }
+    ' "$file"
 }
 
 apply_ipset_mode_file() {
@@ -549,13 +556,17 @@ build_sorted_strategy_list() {
     sdir=$(strat_dir)
     mkdir -p "$CACHE_DIR"
 
-    ls -1 "$sdir" 2>/dev/null | grep '^general.*\.bat$' | awk '
+    ls -1 "$sdir" 2>/dev/null | grep -E '^(custom|general).*\.bat$' | awk '
     {
         name = $0
         key = name
         sub(/\.bat$/, "", key)
+        if (name ~ /^custom/) {
+            printf "0000_0000|%s\n", name
+            next
+        }
         if (key == "general") {
-            printf "0000|%s\n", name
+            printf "0001_0000|%s\n", name
             next
         }
         sub(/^general \(/, "", key)
@@ -617,6 +628,7 @@ EOF
         return 1
     fi
 
+    # Update general*.bat while preserving any user custom*.bat (such as custom (HYBRID BEST).bat)
     rm -f "${sdir}"/general*.bat 2>/dev/null || true
     local bat_count=0 bf
     for bf in "${src_root}"/general*.bat; do
@@ -709,7 +721,7 @@ silent_reapply_zapret2() {
 }
 
 # ==============================================================================
-# CONVERT .BAT -> OPENWRT ZAPRET2 & APPLY
+# CONVERT .BAT -> OPENWRT ZAPRET2 & APPLY (WITH USER PRIORITY & EXCLUSIONS)
 # ==============================================================================
 convert_and_apply_bat() {
     local strat_name="$1"
@@ -720,6 +732,12 @@ convert_and_apply_bat() {
     out_opt="${CACHE_DIR}/converted_opt.txt"
 
     if [ ! -s "$bat_file" ]; then
+        case "$strat_name" in
+            custom*)
+                [ "$quiet" = "0" ] && printf "${C_RED}[!] Гибридная стратегия ещё не собрана.${C_RESET}\n"
+                return 1
+                ;;
+        esac
         local enc_name
         enc_name=$(url_encode_name "$strat_name")
         if ! http_get "${FLOWSEAL_RAW}/${enc_name}" "$bat_file"; then
@@ -731,7 +749,10 @@ convert_and_apply_bat() {
     ensure_user_lists
     apply_ipset_mode_file
 
-    # Resolve GameFilter ports
+    local has_user_dom=0 has_user_ip=0
+    list_has_real_entries "${Z2_LISTS}/list-general-user.txt" "domain.example.abc" && has_user_dom=1
+    list_has_real_entries "${Z2_LISTS}/ipset-general-user.txt" "203.0.113.113/32" && has_user_ip=1
+
     local gf_tcp="12" gf_udp="12" ports_tcp="80,443,2053,2083,2087,2096,8443" ports_udp="443,19294-19344,50000-50100"
     case "$GAME_FILTER_MODE" in
         all)
@@ -749,7 +770,6 @@ convert_and_apply_bat() {
             ;;
     esac
 
-    # Resolve YouTube / Googlevideo profile (replaces redundant .bat Googlevideo block cleanly)
     local yws_opts="" yws_profile="" yws_extra_init="" yws_fixer="--lua-desync=wssize_fixer:wsize=1:scale=1"
     if ! grep -q "wssize_fixer" "${Z2_LUA}/wssize-retry.lua" 2>/dev/null && [ -f "${Z2_LUA}/wssize-compensate.lua" ]; then
         yws_extra_init="--lua-init=@${Z2_LUA}/wssize-compensate.lua
@@ -760,13 +780,16 @@ convert_and_apply_bat() {
 --lua-desync=wssize:wsize=1:scale=1"
     fi
 
+    local u_excl="--hostlist-exclude=${Z2_LISTS}/list-exclude-user.txt
+--ipset-exclude=${Z2_LISTS}/ipset-exclude-user.txt"
+
     case "$YOUTUBE_WS_MODE" in
         hostfakesplit)
-            # PAWS tcp_ts=-600000 + repeats=4 works on 3-hop local ISP GGC caches, YouTube API, and remote Google CDNs
-            yws_profile="--name=Google_YouTube_HFS
+            # Dedicated *.googlevideo.com PAWS profile (works on 3-hop local GGC + remote CDN) while preserving .bat Youtube block
+            yws_profile="--name=Googlevideo_HFS
 --filter-tcp=443
---hostlist=${Z2_LISTS}/list-google.txt
 --hostlist-domains=googlevideo.com
+${u_excl}
 --payload=tls_client_hello
 --lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=4
 --new"
@@ -792,6 +815,7 @@ ${ws_blob}${yws_extra_init}--lua-init=@${Z2_LUA}/wssize-retry.lua"
             yws_profile="--name=GooglevideoWS
 --filter-tcp=443
 --hostlist-domains=googlevideo.com
+${u_excl}
 --payload=all
 --lua-desync=wssize_first_retry
 ${yws_fixer}
@@ -818,11 +842,49 @@ ${ws_tail}
         -v yws_profile="$yws_profile" \
         -v ttl_mode="$TTL_MODE" \
         -v ttl_custom="$TTL_CUSTOM" \
+        -v has_user_dom="$has_user_dom" \
+        -v has_user_ip="$has_user_ip" \
     '
+    function emit_line(ln,    n, i, parts) {
+        n = split(ln, parts, /[ \t]+/)
+        for (i = 1; i <= n; i++) {
+            if (parts[i] != "") print parts[i]
+        }
+    }
+    function flush_buffered_domain_tls(    j) {
+        # Emit high-priority User_Bypass profiles BEFORE Domain_TLS so user bypass overrides built-in Flowseal list-exclude.txt (e.g. .ru),
+        # while STILL respecting user exclusions (list-exclude-user.txt & ipset-exclude-user.txt)!
+        if (has_user_dom == 1 && dtls_desync_n > 0) {
+            print "--name=User_Bypass_Domains"
+            print "--filter-tcp=80,443"
+            print "--hostlist=" z2_lists "list-general-user.txt"
+            print "--hostlist-exclude=" z2_lists "list-exclude-user.txt"
+            print "--ipset-exclude=" z2_lists "ipset-exclude-user.txt"
+            for (j = 1; j <= dtls_desync_n; j++) print dtls_desync[j]
+            print "--new"
+        }
+        if (has_user_ip == 1 && dtls_desync_n > 0) {
+            print "--name=User_Bypass_IPs"
+            print "--filter-tcp=80,443,8443"
+            print "--ipset=" z2_lists "ipset-general-user.txt"
+            print "--hostlist-exclude=" z2_lists "list-exclude-user.txt"
+            print "--ipset-exclude=" z2_lists "ipset-exclude-user.txt"
+            for (j = 1; j <= dtls_desync_n; j++) print dtls_desync[j]
+            print "--new"
+        }
+        for (j = 1; j <= dtls_all_n; j++) print dtls_all[j]
+        dtls_all_n = 0
+        dtls_desync_n = 0
+        in_dtls = 0
+    }
     BEGIN {
         started = 0
         proto = "tcp"
         skip_mode = ""
+        cur_name = ""
+        in_dtls = 0
+        dtls_all_n = 0
+        dtls_desync_n = 0
         print "--comment=" comment
         if (yws_opts != "") print yws_opts
     }
@@ -842,6 +904,7 @@ ${ws_tail}
                 if (skip_mode == "emit_new") print "--new"
                 skip_mode = ""
                 proto = "tcp"
+                cur_name = ""
             }
             next
         }
@@ -866,7 +929,9 @@ ${ws_tail}
         }
 
         if ($0 ~ /^--new$/) {
+            if (in_dtls) flush_buffered_domain_tls()
             proto = "tcp"
+            cur_name = ""
             print "--new"
             next
         }
@@ -875,22 +940,18 @@ ${ws_tail}
         if ($0 ~ /^--filter-tcp=/ || $0 ~ /^--filter-l7=.*(tls|http)/ || $0 ~ /^--payload=.*(tls_client_hello|http_req)/) proto = "tcp"
 
         if ($0 ~ /^--name="/) {
+            if (in_dtls) flush_buffered_domain_tls()
             name = $0
             sub(/^--name="/, "", name)
             sub(/"$/, "", name)
             gsub(/[^A-Za-z0-9_.-]/, "_", name)
+            cur_name = name
 
-            # Avoid duplicate Googlevideo / Youtube TCP-443 profile when custom profile already covers them
             if (name == "Googlevideo" && yws_profile != "") {
                 skip_mode = "swallow_new"
                 next
             }
-            if (name == "Youtube" && yws_mode == "hostfakesplit") {
-                skip_mode = "swallow_new"
-                next
-            }
 
-            # Replace Flowseal GameFilter_UDP with stun.bin + -d2 when stun_d2 is selected
             if (name == "GameFilter_UDP" && game_udp_strat == "stun_d2") {
                 skip_mode = "emit_new"
                 print "--name=GameFilter_UDP"
@@ -908,7 +969,18 @@ ${ws_tail}
                 next
             }
 
+            if (name == "Domain_TLS" && (has_user_dom == 1 || has_user_ip == 1)) {
+                in_dtls = 1
+                dtls_all[++dtls_all_n] = "--name=Domain_TLS"
+                next
+            }
+
             print "--name=" name
+            # Ensure Youtube and Discord_Media also respect user exclusions
+            if (name == "Youtube" || name == "Discord_Media") {
+                print "--hostlist-exclude=" z2_lists "list-exclude-user.txt"
+                print "--ipset-exclude=" z2_lists "ipset-exclude-user.txt"
+            }
             next
         }
 
@@ -922,6 +994,11 @@ ${ws_tail}
         gsub(/"/, "")
 
         if (ipset_mode == "any" && $0 ~ /^--ipset=.*ipset-all\.txt$/) next
+
+        # Ensure Youtube hostfakesplit has repeats=4 for rock-solid reliability on YouTube API
+        if (cur_name == "Youtube" && yws_mode == "hostfakesplit" && $0 ~ /^--lua-desync=hostfakesplit:/ && $0 !~ /repeats=/) {
+            $0 = $0 ":repeats=4"
+        }
 
         if ($0 ~ /^--lua-desync=fake:/ && $0 !~ /ip_ttl=/ && $0 !~ /ip_autottl=/) {
             if (ttl_mode == "ttl5") {
@@ -937,10 +1014,23 @@ ${ws_tail}
             }
         }
 
-        n = split($0, parts, /[ \t]+/)
-        for (i = 1; i <= n; i++) {
-            if (parts[i] != "") print parts[i]
+        if (in_dtls) {
+            n = split($0, parts, /[ \t]+/)
+            for (i = 1; i <= n; i++) {
+                if (parts[i] != "") {
+                    dtls_all[++dtls_all_n] = parts[i]
+                    if (parts[i] ~ /^--(out-range|in-range|payload|lua-desync)=/) {
+                        dtls_desync[++dtls_desync_n] = parts[i]
+                    }
+                }
+            }
+            next
         }
+
+        emit_line($0)
+    }
+    END {
+        if (in_dtls) flush_buffered_domain_tls()
     }
     ' "$bat_file" > "$out_opt"
 
@@ -949,7 +1039,6 @@ ${ws_tail}
         return 1
     fi
 
-    # Remove trailing --new if the skipped profile happened to be the last one
     sed '$ { /^--new$/d; }' "$out_opt" > "${out_opt}.clean" && mv -f "${out_opt}.clean" "$out_opt"
 
     local cur_offload cur_dbg cur_dbg_max cur_dbg_file
@@ -1026,13 +1115,25 @@ menu_select_strategy() {
     ensure_assets_present || { pause; return; }
 
     clear_screen
-    local list_file="${CACHE_DIR}/strategies.list"
-    local i=0 line num="" chosen=""
-    printf "${C_BOLD}Доступные стратегии Flowseal:${C_RESET}\n"
+    local sdir list_file="${CACHE_DIR}/strategies.list"
+    sdir=$(strat_dir)
+    build_sorted_strategy_list || true
+
+    local i=0 line num="" chosen="" meta=""
+    printf "${C_BOLD}Доступные стратегии (Flowseal + ваши гибридные):${C_RESET}\n"
     while IFS= read -r line; do
         i=$((i + 1))
+        meta=""
+        case "$line" in
+            custom*)
+                meta=$(sed -n 's/^:: Z2FLOW_HYBRID: //p' "${sdir}/${line}" 2>/dev/null | head -n 1)
+                [ -n "$meta" ] && meta=" [${meta}]"
+                ;;
+        esac
         if [ "$line" = "$ACTIVE_STRATEGY" ]; then
-            printf "  ${C_GREEN}%2d. * %s${C_RESET}\n" "$i" "$line"
+            printf "  ${C_GREEN}%2d. * %s%s${C_RESET}\n" "$i" "$line" "$meta"
+        elif [ -n "$meta" ]; then
+            printf "  ${C_CYAN}%2d.   %s%s${C_RESET}\n" "$i" "$line" "$meta"
         else
             printf "  %2d.   %s\n" "$i" "$line"
         fi
@@ -1064,13 +1165,11 @@ menu_select_strategy() {
 }
 
 # ==============================================================================
-# BENCHMARK & TEST ENGINE (STRATEGIES, GAMES, GOOGLE/GGC, TARGET PROBE)
+# BENCHMARK ENGINE & HYBRID STRATEGY BUILDER (BEST YT + BEST DISCORD + BEST CDN)
 # ==============================================================================
 LAST_TEST_MS=0
 
 test_one_url() {
-    # $1 = url, $2 = min_bytes
-    # Captures curl metrics cleanly even if body transfer hits max-time after min_bytes
     local url="$1" min_b="${2:-0}" out
     out=$(curl -4 -sS --no-keepalive -o /dev/null -w '%{http_code} %{size_download} %{time_total}' \
         --connect-timeout 3 --max-time 4 "$url" 2>/dev/null || true)
@@ -1122,50 +1221,64 @@ EOF
 }
 
 eval_one_strategy() {
-    # 9 targets: YT, IMG, DC, CDN, FIL, CF(87KB), PW(25KB), EU(DE/NL), RU
+    # Evaluates 9 targets and records per-category scores + latencies for Hybrid assembly:
+    # - YT group  (max 2): YT, IMG
+    # - DC group  (max 3): DC, CDN, FIL
+    # - WEB group (max 4): CF-87K, PW-25K, EU-DC, RU
     local strat="$1"
     local ok=0 total_ms=0 detail=""
+    local yt_ok=0 yt_ms=0 dc_ok=0 dc_ms=0 web_ok=0 web_ms=0
 
+    # --- Group 1: YouTube & Google ---
     if test_one_url "https://www.youtube.com" 10000; then
-        ok=$((ok+1)); detail="${detail}YT+ "; total_ms=$((total_ms + LAST_TEST_MS))
+        ok=$((ok+1)); yt_ok=$((yt_ok+1)); detail="${detail}YT+ "
+        total_ms=$((total_ms + LAST_TEST_MS)); yt_ms=$((yt_ms + LAST_TEST_MS))
     else
-        detail="${detail}YT- "; total_ms=$((total_ms + 4000))
+        detail="${detail}YT- "; total_ms=$((total_ms + 4000)); yt_ms=$((yt_ms + 4000))
     fi
 
     if test_one_url "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" 1000; then
-        ok=$((ok+1)); detail="${detail}IMG+ "; total_ms=$((total_ms + LAST_TEST_MS))
+        ok=$((ok+1)); yt_ok=$((yt_ok+1)); detail="${detail}IMG+ "
+        total_ms=$((total_ms + LAST_TEST_MS)); yt_ms=$((yt_ms + LAST_TEST_MS))
     else
-        detail="${detail}IMG- "; total_ms=$((total_ms + 4000))
+        detail="${detail}IMG- "; total_ms=$((total_ms + 4000)); yt_ms=$((yt_ms + 4000))
     fi
 
+    # --- Group 2: Discord (Web + CDN + File Uploads) ---
     if test_one_url "https://discord.com" 10000; then
-        ok=$((ok+1)); detail="${detail}DC+ "; total_ms=$((total_ms + LAST_TEST_MS))
+        ok=$((ok+1)); dc_ok=$((dc_ok+1)); detail="${detail}DC+ "
+        total_ms=$((total_ms + LAST_TEST_MS)); dc_ms=$((dc_ms + LAST_TEST_MS))
     else
-        detail="${detail}DC- "; total_ms=$((total_ms + 4000))
+        detail="${detail}DC- "; total_ms=$((total_ms + 4000)); dc_ms=$((dc_ms + 4000))
     fi
 
     if test_one_url "https://cdn.discordapp.com" 0; then
-        ok=$((ok+1)); detail="${detail}CDN+ "; total_ms=$((total_ms + LAST_TEST_MS))
+        ok=$((ok+1)); dc_ok=$((dc_ok+1)); detail="${detail}CDN+ "
+        total_ms=$((total_ms + LAST_TEST_MS)); dc_ms=$((dc_ms + LAST_TEST_MS))
     else
-        detail="${detail}CDN- "; total_ms=$((total_ms + 4000))
+        detail="${detail}CDN- "; total_ms=$((total_ms + 4000)); dc_ms=$((dc_ms + 4000))
     fi
 
     if test_one_url "https://discord-attachments-uploads-prd.storage.googleapis.com" 0; then
-        ok=$((ok+1)); detail="${detail}FIL+ "; total_ms=$((total_ms + LAST_TEST_MS))
+        ok=$((ok+1)); dc_ok=$((dc_ok+1)); detail="${detail}FIL+ "
+        total_ms=$((total_ms + LAST_TEST_MS)); dc_ms=$((dc_ms + LAST_TEST_MS))
     else
-        detail="${detail}FIL- "; total_ms=$((total_ms + 4000))
+        detail="${detail}FIL- "; total_ms=$((total_ms + 4000)); dc_ms=$((dc_ms + 4000))
     fi
 
+    # --- Group 3: General Websites, CDN >16KB (Cloudflare + Hetzner), EU & RU ---
     if test_one_url "https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js" 80000; then
-        ok=$((ok+1)); detail="${detail}CF+ "; total_ms=$((total_ms + LAST_TEST_MS))
+        ok=$((ok+1)); web_ok=$((web_ok+1)); detail="${detail}CF+ "
+        total_ms=$((total_ms + LAST_TEST_MS)); web_ms=$((web_ms + LAST_TEST_MS))
     else
-        detail="${detail}CF- "; total_ms=$((total_ms + 4000))
+        detail="${detail}CF- "; total_ms=$((total_ms + 4000)); web_ms=$((web_ms + 4000))
     fi
 
     if test_one_url "https://portwatch-vi.xyz/" 25000; then
-        ok=$((ok+1)); detail="${detail}PW+ "; total_ms=$((total_ms + LAST_TEST_MS))
+        ok=$((ok+1)); web_ok=$((web_ok+1)); detail="${detail}PW+ "
+        total_ms=$((total_ms + LAST_TEST_MS)); web_ms=$((web_ms + LAST_TEST_MS))
     else
-        detail="${detail}PW- "; total_ms=$((total_ms + 4000))
+        detail="${detail}PW- "; total_ms=$((total_ms + 4000)); web_ms=$((web_ms + 4000))
     fi
 
     local eu_ms=0
@@ -1173,18 +1286,20 @@ eval_one_strategy() {
         eu_ms=$((eu_ms + LAST_TEST_MS))
         if test_one_url "https://mirror.nl.leaseweb.net/" 100; then
             eu_ms=$((eu_ms + LAST_TEST_MS))
-            ok=$((ok+1)); detail="${detail}EU+ "; total_ms=$((total_ms + eu_ms / 2))
+            ok=$((ok+1)); web_ok=$((web_ok+1)); detail="${detail}EU+ "
+            total_ms=$((total_ms + eu_ms / 2)); web_ms=$((web_ms + eu_ms / 2))
         else
-            detail="${detail}EU- "; total_ms=$((total_ms + 4000))
+            detail="${detail}EU- "; total_ms=$((total_ms + 4000)); web_ms=$((web_ms + 4000))
         fi
     else
-        detail="${detail}EU- "; total_ms=$((total_ms + 4000))
+        detail="${detail}EU- "; total_ms=$((total_ms + 4000)); web_ms=$((web_ms + 4000))
     fi
 
     if test_one_url "https://ya.ru" 0; then
-        ok=$((ok+1)); detail="${detail}RU+"; total_ms=$((total_ms + LAST_TEST_MS))
+        ok=$((ok+1)); web_ok=$((web_ok+1)); detail="${detail}RU+"
+        total_ms=$((total_ms + LAST_TEST_MS)); web_ms=$((web_ms + LAST_TEST_MS))
     else
-        detail="${detail}RU-"; total_ms=$((total_ms + 4000))
+        detail="${detail}RU-"; total_ms=$((total_ms + 4000)); web_ms=$((web_ms + 4000))
     fi
 
     local sort_key=$((ok * 1000000 - total_ms))
@@ -1198,7 +1313,211 @@ eval_one_strategy() {
         printf "%-34s | ${C_RED}%d / 9 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
     fi
 
-    printf "%08d|%d|%d|%s|%s\n" "$sort_key" "$ok" "$total_ms" "$strat" "$detail"
+    printf "%08d|%d|%d|%s|%s|%d|%d|%d|%d|%d|%d\n" \
+        "$sort_key" "$ok" "$total_ms" "$strat" "$detail" \
+        "$yt_ok" "$yt_ms" "$dc_ok" "$dc_ms" "$web_ok" "$web_ms"
+}
+
+extract_bat_globals() {
+    # Extracts --blob= and --lua-init= lines before --template=i from a .bat file
+    awk '
+        { gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]*\^[ \t]*$/, ""); sub(/[ \t]+$/, "") }
+        /^--template=/ { exit }
+        /^--blob=/ || /^--lua-init=/ { print $0 }
+    ' "$1"
+}
+
+extract_bat_domain_tls_desync() {
+    # Extracts only range/payload/lua-desync lines from --name="Domain TLS" of $1
+    awk '
+        BEGIN { inside = 0 }
+        {
+            gsub(/\r/, "")
+            sub(/^[ \t]+/, "")
+            sub(/[ \t]*\^[ \t]*$/, "")
+            sub(/[ \t]+$/, "")
+            if ($0 == "") next
+            if (!inside) {
+                if ($0 == "--name=\"Domain TLS\"") inside = 1
+                next
+            }
+            if ($0 == "--new" || $0 ~ /^--name="/) exit
+            if ($0 ~ /^--(out-range|in-range|payload|lua-desync)=/) {
+                print $0 " ^"
+            }
+        }
+    ' "$1"
+}
+
+generate_hybrid_bat() {
+    # $1 = yt_strat, $2 = dc_strat, $3 = web_strat
+    local yt_s="$1" dc_s="$2" web_s="$3"
+    local sdir yt_f dc_f web_f out_f
+    sdir=$(strat_dir)
+    yt_f="${sdir}/${yt_s}"
+    dc_f="${sdir}/${dc_s}"
+    web_f="${sdir}/${web_s}"
+    out_f="${sdir}/${HYBRID_STRAT_NAME}"
+
+    [ -s "$yt_f" ] && [ -s "$dc_f" ] && [ -s "$web_f" ] || return 1
+
+    local short_yt short_dc short_web
+    short_yt=$(printf "%s" "$yt_s" | sed 's/\.bat$//;s/^general //')
+    short_dc=$(printf "%s" "$dc_s" | sed 's/\.bat$//;s/^general //')
+    short_web=$(printf "%s" "$web_s" | sed 's/\.bat$//;s/^general //')
+
+    # Deduplicate global --blob (by blob name) and --lua-init lines across all 3 winning strategies
+    local globals_tmp="${CACHE_DIR}/hybrid_globals.tmp"
+    {
+        extract_bat_globals "$yt_f"
+        extract_bat_globals "$dc_f"
+        extract_bat_globals "$web_f"
+    } | awk '
+        /^--blob=/ {
+            bname = $0
+            sub(/^--blob=/, "", bname)
+            sub(/:.*$/, "", bname)
+            if (seen_blob[bname]++) next
+            print $0 " ^"
+            next
+        }
+        /^--lua-init=/ {
+            if (seen_init[$0]++) next
+            print $0 " ^"
+        }
+    ' > "$globals_tmp"
+
+    {
+        printf "@echo off\n"
+        printf ":: Z2FLOW_HYBRID: YT=%s | DC=%s | CDN=%s\n" "$short_yt" "$short_dc" "$short_web"
+        printf 'start "zapret: hybrid" /min "%%BIN%%winws2.exe" %%YoutubeWSOptions%% ^\n'
+        cat "$globals_tmp"
+        cat <<'EOF'
+--template=i ^
+--ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" ^
+--new ^
+--template=h ^
+--hostlist-exclude="%LISTS%list-exclude.txt" --hostlist-exclude="%LISTS%list-exclude-user.txt" ^
+--import=i ^
+--new ^
+%YoutubeWSProfile% ^
+EOF
+        # 1. Domain Quic from WEB winner
+        awk -v t='--name="Domain Quic"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$web_f"
+
+        # 2. Discord Voice & Discord Media from DISCORD winner
+        awk -v t='--name="Discord Voice"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$dc_f"
+        awk -v t='--name="Discord Media"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$dc_f"
+
+        # 3. Googlevideo (if present) & Youtube from YOUTUBE winner
+        awk -v t='--name="Googlevideo"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$yt_f"
+        awk -v t='--name="Youtube"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$yt_f"
+
+        # 4. Dedicated Discord TLS (Web + CDN + Attachments) from DISCORD winner's Domain TLS desync
+        printf -- '--name="Discord TLS" ^\n'
+        printf -- '--filter-tcp=80,443 ^\n'
+        printf -- '--hostlist-domains=discord.com,discordapp.com,discordapp.net,discord.gg,discord.media,discord.new,discord.gift,discordstatus.com,discord-attachments-uploads-prd.storage.googleapis.com ^\n'
+        printf -- '--import=h ^\n'
+        extract_bat_domain_tls_desync "$dc_f"
+        printf -- '--new ^\n'
+
+        # 5. Domain TLS, IP Quic, IP TLS, GameFilter TCP, GameFilter UDP from WEB/CDN winner
+        awk -v t='--name="Domain TLS"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$web_f"
+        awk -v t='--name="IP Quic"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$web_f"
+        awk -v t='--name="IP TLS"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$web_f"
+        awk -v t='--name="GameFilter TCP"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$web_f"
+        awk -v t='--name="GameFilter UDP"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){exit}print $0 " ^"}' "$web_f" | sed '$ s/ \^$//'
+    } > "$out_f"
+
+    rm -f "$globals_tmp"
+    build_sorted_strategy_list || true
+    [ -s "$out_f" ]
+}
+
+select_category_winners() {
+    # Reads $1 (results_file) and sets:
+    # HYB_YT_STRAT, HYB_YT_INFO, HYB_DC_STRAT, HYB_DC_INFO, HYB_WEB_STRAT, HYB_WEB_INFO
+    local res_file="$1"
+    local winners
+    winners=$(awk -F'|' '
+        $5 == "CRASH" || $4 ~ /^custom/ { next }
+        {
+            tot_ok = $2 + 0; tot_ms = $3 + 0; st = $4
+            yt_ok  = $6 + 0; yt_ms  = $7 + 0
+            dc_ok  = $8 + 0; dc_ms  = $9 + 0
+            wb_ok  = $10 + 0; wb_ms = $11 + 0
+
+            yt_k = yt_ok * 100000000 - yt_ms * 100 + tot_ok
+            dc_k = dc_ok * 100000000 - dc_ms * 100 + tot_ok
+            wb_k = wb_ok * 100000000 - wb_ms * 100 + tot_ok
+
+            if (yt_st == "" || yt_k > best_yt_k) { best_yt_k = yt_k; yt_st = st; yt_inf = yt_ok "/2, " yt_ms " мс" }
+            if (dc_st == "" || dc_k > best_dc_k) { best_dc_k = dc_k; dc_st = st; dc_inf = dc_ok "/3, " dc_ms " мс" }
+            if (wb_st == "" || wb_k > best_wb_k) { best_wb_k = wb_k; wb_st = st; wb_inf = wb_ok "/4, " wb_ms " мс" }
+        }
+        END {
+            printf "%s|%s\n%s|%s\n%s|%s\n", yt_st, yt_inf, dc_st, dc_inf, wb_st, wb_inf
+        }
+    ' "$res_file")
+
+    HYB_YT_STRAT=$(printf "%s\n" "$winners" | sed -n '1p' | cut -d'|' -f1)
+    HYB_YT_INFO=$(printf "%s\n" "$winners" | sed -n '1p' | cut -d'|' -f2)
+    HYB_DC_STRAT=$(printf "%s\n" "$winners" | sed -n '2p' | cut -d'|' -f1)
+    HYB_DC_INFO=$(printf "%s\n" "$winners" | sed -n '2p' | cut -d'|' -f2)
+    HYB_WEB_STRAT=$(printf "%s\n" "$winners" | sed -n '3p' | cut -d'|' -f1)
+    HYB_WEB_INFO=$(printf "%s\n" "$winners" | sed -n '3p' | cut -d'|' -f2)
+    [ -n "$HYB_YT_STRAT" ] && [ -n "$HYB_DC_STRAT" ] && [ -n "$HYB_WEB_STRAT" ]
+}
+
+assemble_and_test_hybrid() {
+    # $1 = results_file, $2 = auto_apply (1 = apply immediately, 0 = ask confirmation)
+    local res_file="$1" auto_apply="${2:-1}"
+    if ! select_category_winners "$res_file"; then
+        printf "${C_RED}[!] Недостаточно данных тестов для сборки гибридной стратегии.${C_RESET}\n"
+        return 1
+    fi
+
+    echo ""
+    printf "${C_BOLD}${C_CYAN}=== СБОРКА СВОЕЙ ГИБРИДНОЙ СТРАТЕГИИ: %s ===${C_RESET}\n" "$HYBRID_STRAT_NAME"
+    printf "  • YouTube и Google:         из ${C_GREEN}%-32s${C_RESET} [%s]\n" "$HYB_YT_STRAT" "$HYB_YT_INFO"
+    printf "  • Discord (Web/CDN/Голос):  из ${C_GREEN}%-32s${C_RESET} [%s]\n" "$HYB_DC_STRAT" "$HYB_DC_INFO"
+    printf "  • Сайты, CDN >16КБ, EU/Игры: из ${C_GREEN}%-32s${C_RESET} [%s]\n\n" "$HYB_WEB_STRAT" "$HYB_WEB_INFO"
+
+    if ! generate_hybrid_bat "$HYB_YT_STRAT" "$HYB_DC_STRAT" "$HYB_WEB_STRAT"; then
+        printf "${C_RED}[!] Ошибка генерации файла %s.${C_RESET}\n" "$HYBRID_STRAT_NAME"
+        return 1
+    fi
+
+    printf "${C_CYAN}[*] Проверяю собранную гибридную стратегию на всех 9 целях...${C_RESET}\n"
+    if ! convert_and_apply_bat "$HYBRID_STRAT_NAME" 1; then
+        printf "${C_RED}[!] nfqws2 не запустился на собранном гибриде.${C_RESET}\n"
+        return 1
+    fi
+
+    local h_row h_sc h_ms
+    h_row=$(eval_one_strategy "$HYBRID_STRAT_NAME")
+    h_sc=$(printf "%s" "$h_row" | cut -d'|' -f2)
+    h_ms=$(printf "%s" "$h_row" | cut -d'|' -f3)
+
+    echo ""
+    if [ "$auto_apply" = "1" ]; then
+        ACTIVE_STRATEGY="$HYBRID_STRAT_NAME"
+        save_settings
+        printf "${C_GREEN}[OK] Ваша гибридная стратегия '%s' (%s/9, %s мс) сохранена и активирована!${C_RESET}\n" \
+            "$HYBRID_STRAT_NAME" "$h_sc" "$h_ms"
+        return 0
+    fi
+
+    printf "Оставить активной собранную гибридную стратегию (%s/9, %s мс)? [Y/n]: " "$h_sc" "$h_ms"
+    local yn=""
+    ask_input yn
+    if is_no "$yn"; then
+        return 2
+    fi
+    ACTIVE_STRATEGY="$HYBRID_STRAT_NAME"
+    save_settings
+    printf "${C_GREEN}[OK] Гибридная стратегия '%s' активирована!${C_RESET}\n" "$HYBRID_STRAT_NAME"
+    return 0
 }
 
 write_quick_bench_list() {
@@ -1219,17 +1538,17 @@ write_quick_bench_list() {
 }
 
 run_bench_batch() {
-    # $1 = input_list, $2 = results_file (appends), $3 = skip_list (optional), $4 = stop_on_9 (1/0)
     local in_list="$1" res_file="$2" skip_list="${3:-}" stop_on_9="${4:-0}"
     local strat row
     while IFS= read -r strat; do
         [ -z "$strat" ] && continue
+        case "$strat" in custom*) continue ;; esac
         if [ -n "$skip_list" ] && grep -Fx "$strat" "$skip_list" >/dev/null 2>&1; then
             continue
         fi
         if ! convert_and_apply_bat "$strat" 1; then
             printf "%-34s | ${C_RED}CRASH ${C_RESET} |    -    | nfqws2 не стартовал\n" "$strat"
-            printf "00000000|0|99999|%s|CRASH\n" "$strat" >> "$res_file"
+            printf "00000000|0|99999|%s|CRASH|0|9999|0|9999|0|9999\n" "$strat" >> "$res_file"
             continue
         fi
         row=$(eval_one_strategy "$strat")
@@ -1254,13 +1573,13 @@ run_benchmark_menu() {
 
     local list_file="${CACHE_DIR}/strategies.list"
     local total mode=""
-    total=$(wc -l < "$list_file")
+    total=$(grep -c '^general' "$list_file" 2>/dev/null || wc -l < "$list_file")
 
     clear_screen
-    printf "${C_BOLD}Тестирование стратегий на роутере:${C_RESET}\n"
+    printf "${C_BOLD}Тестирование стратегий и сборка гибрида:${C_RESET}\n"
     print_quick_warnings
-    echo "  1. Быстрый тест (8 популярных: EXP, SIMPLE FAKE ALT2/ALT, ALT, ALT4, ALT11, FAKE TLS AUTO/ALT2)"
-    echo "  2. Полный тест ВСЕХ стратегий (${total} шт., ~3-5 минут)"
+    echo "  1. Быстрый тест (8 популярных стратегий)"
+    echo "  2. Полный тест ВСЕХ стратегий Flowseal (${total} шт., ~3-5 минут)"
     echo "  0. Назад"
     printf "Выбор: "
     ask_input mode
@@ -1268,7 +1587,7 @@ run_benchmark_menu() {
     local test_list="${CACHE_DIR}/bench_targets.list"
     case "$mode" in
         1) write_quick_bench_list "$list_file" "$test_list" ;;
-        2) cp -f "$list_file" "$test_list" ;;
+        2) grep '^general' "$list_file" > "$test_list" ;;
         *) return ;;
     esac
 
@@ -1289,29 +1608,53 @@ run_benchmark_menu() {
 
     echo ""
     printf "${C_BOLD}=== РЕЙТИНГ СТРАТЕГИЙ (С УЧЁТОМ СКОРОСТИ ОТКЛИКА) ===${C_RESET}\n"
-    head -n 10 "$sorted_file" | while IFS='|' read -r _sk sc ms st dt; do
+    head -n 10 "$sorted_file" | while IFS='|' read -r _sk sc ms st dt _rest; do
         printf "  ${C_GREEN}%s/9${C_RESET} (%5dms)  %-34s  %s\n" "$sc" "$ms" "$st" "$dt"
     done
 
-    local best_score best_ms best_strat yn=""
+    local best_score best_ms best_strat act=""
     best_score=$(head -n 1 "$sorted_file" | cut -d'|' -f2)
     best_ms=$(head -n 1 "$sorted_file" | cut -d'|' -f3)
     best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f4)
 
+    if select_category_winners "$sorted_file"; then
+        echo ""
+        printf "${C_BOLD}Лучшие блоки по отдельным направлениям:${C_RESET}\n"
+        printf "  • YouTube/Google: %s (%s)\n" "$HYB_YT_STRAT" "$HYB_YT_INFO"
+        printf "  • Discord:        %s (%s)\n" "$HYB_DC_STRAT" "$HYB_DC_INFO"
+        printf "  • Сайты и CDN:    %s (%s)\n" "$HYB_WEB_STRAT" "$HYB_WEB_INFO"
+    fi
+
     echo ""
     if [ -n "$best_strat" ] && [ "${best_score:-0}" -gt 0 ] 2>/dev/null; then
-        printf "${C_GREEN}Лучшая стратегия: %s (%s/9, %s мс)${C_RESET}\n" "$best_strat" "$best_score" "$best_ms"
-        printf "Применить её сейчас? [Y/n]: "
-        ask_input yn
-        if is_no "$yn"; then
-            ACTIVE_STRATEGY="$saved_strat"
-            save_settings
-            restore_zapret2_uci "$saved_uci" "$was_running"
-            printf "${C_YELLOW}[*] Отменено. Предыдущая конфигурация (%s) восстановлена.${C_RESET}\n" "${saved_strat:-предыдущая}"
-        else
-            rm -f "$saved_uci"
-            convert_and_apply_bat "$best_strat" 0
-        fi
+        printf "${C_BOLD}Что применить?${C_RESET}\n"
+        printf "  ${C_GREEN}1. Лучшую готовую стратегию: %s (%s/9, %s мс)${C_RESET}\n" "$best_strat" "$best_score" "$best_ms"
+        printf "  ${C_CYAN}2. Собрать и применить СВОЮ гибридную стратегию из лучших блоков [%s]${C_RESET}\n" "$HYBRID_STRAT_NAME"
+        echo "  0. Отмена (вернуть предыдущую конфигурацию)"
+        printf "Выбор [1/2/0, Enter=1]: "
+        ask_input act
+        case "$act" in
+            ""|1|y|Y)
+                rm -f "$saved_uci"
+                convert_and_apply_bat "$best_strat" 0
+                ;;
+            2)
+                if assemble_and_test_hybrid "$sorted_file" 0; then
+                    rm -f "$saved_uci"
+                else
+                    ACTIVE_STRATEGY="$saved_strat"
+                    save_settings
+                    restore_zapret2_uci "$saved_uci" "$was_running"
+                    printf "${C_YELLOW}[*] Восстановлена предыдущая стратегия (%s).${C_RESET}\n" "${saved_strat:-предыдущая}"
+                fi
+                ;;
+            *)
+                ACTIVE_STRATEGY="$saved_strat"
+                save_settings
+                restore_zapret2_uci "$saved_uci" "$was_running"
+                printf "${C_YELLOW}[*] Отменено. Предыдущая конфигурация (%s) восстановлена.${C_RESET}\n" "${saved_strat:-предыдущая}"
+                ;;
+        esac
     else
         ACTIVE_STRATEGY="$saved_strat"
         save_settings
@@ -1321,8 +1664,102 @@ run_benchmark_menu() {
     pause
 }
 
+menu_hybrid_builder() {
+    clear_screen
+    require_zapret2_installed || { pause; return; }
+    ensure_assets_present || { pause; return; }
+
+    local list_file="${CACHE_DIR}/strategies.list"
+    local results_file="${CACHE_DIR}/bench_results.txt"
+    local sorted_file="${CACHE_DIR}/bench_sorted.txt"
+    local total
+    total=$(grep -c '^general' "$list_file" 2>/dev/null || wc -l < "$list_file")
+
+    printf "${C_BOLD}${C_CYAN}=== КОНСТРУКТОР СВОЕЙ ГИБРИДНОЙ СТРАТЕГИИ ===${C_RESET}\n"
+    printf "${C_GRAY}Тестирует стратегии и берёт лучший блок отдельно для YouTube, отдельно для Discord и отдельно для сайтов/CDN.${C_RESET}\n\n"
+    echo "  1. Быстрая сборка гибрида (из 8 популярных стратегий, ~1 мин)"
+    echo "  2. Максимальная сборка гибрида (из ВСЕХ ${total} стратегий Flowseal, ~3-5 мин)"
+    if [ -s "$sorted_file" ] && awk -F'|' 'NF>=11 && $5!="CRASH"{found=1;exit} END{exit(found?0:1)}' "$sorted_file" 2>/dev/null; then
+        echo "  3. Собрать мгновенно из результатов последнего проведённого теста"
+    fi
+    echo "  0. Назад"
+    printf "\nВыбор: "
+    local mode=""
+    ask_input mode
+
+    local saved_uci="${CACHE_DIR}/pre_hyb_zapret2.uci"
+    local saved_strat="$ACTIVE_STRATEGY"
+    local was_running=0
+    is_zapret2_running && was_running=1
+    [ -f "$Z2_UCI" ] && cp -f "$Z2_UCI" "$saved_uci"
+
+    local test_list="${CACHE_DIR}/bench_targets.list"
+    case "$mode" in
+        1)
+            clear_screen
+            write_quick_bench_list "$list_file" "$test_list"
+            : > "$results_file"
+            print_bench_header
+            run_bench_batch "$test_list" "$results_file" "" 0
+            sort -nr "$results_file" > "$sorted_file"
+            ;;
+        2)
+            clear_screen
+            grep '^general' "$list_file" > "$test_list"
+            : > "$results_file"
+            print_bench_header
+            run_bench_batch "$test_list" "$results_file" "" 0
+            sort -nr "$results_file" > "$sorted_file"
+            ;;
+        3)
+            if [ ! -s "$sorted_file" ]; then
+                rm -f "$saved_uci"
+                return
+            fi
+            clear_screen
+            ;;
+        *)
+            rm -f "$saved_uci"
+            return
+            ;;
+    esac
+
+    if assemble_and_test_hybrid "$sorted_file" 0; then
+        rm -f "$saved_uci"
+    else
+        ACTIVE_STRATEGY="$saved_strat"
+        save_settings
+        restore_zapret2_uci "$saved_uci" "$was_running"
+        printf "${C_YELLOW}[*] Восстановлена предыдущая конфигурация (%s).${C_RESET}\n" "${saved_strat:-предыдущая}"
+    fi
+    pause
+}
+
+run_hybrid_cli() {
+    # Non-interactive CLI: z2flow --hybrid [full|quick]
+    local mode="${1:-quick}"
+    require_zapret2_installed || return 1
+    ensure_assets_present || return 1
+    local list_file="${CACHE_DIR}/strategies.list"
+    local test_list="${CACHE_DIR}/bench_targets.list"
+    local results_file="${CACHE_DIR}/bench_results.txt"
+    local sorted_file="${CACHE_DIR}/bench_sorted.txt"
+    if [ "$mode" = "full" ]; then
+        grep '^general' "$list_file" > "$test_list"
+    else
+        write_quick_bench_list "$list_file" "$test_list"
+    fi
+    : > "$results_file"
+    print_bench_header
+    run_bench_batch "$test_list" "$results_file" "" 0
+    sort -nr "$results_file" > "$sorted_file"
+    assemble_and_test_hybrid "$sorted_file" 1
+}
+
+# ==============================================================================
+# GAMES TEST & GOOGLE / GOOGLEVIDEO TEST
+# ==============================================================================
 run_games_check() {
-    # Generic gaming connectivity check (9 targets, no specific game branding)
     local quiet="${1:-0}"
     local ok=0 total_ms=0
 
@@ -1434,7 +1871,6 @@ auto_tune_game_filter() {
 }
 
 run_google_check() {
-    # Tests core Google services + YouTube + discovered/redirector *.googlevideo.com caches
     printf "${C_BOLD}${C_CYAN}=== ПРОВЕРКА СЕРВИСОВ GOOGLE И *.GOOGLEVIDEO.COM ===${C_RESET}\n"
     printf "  Режим YouTube/Googlevideo: ${C_CYAN}%s${C_RESET} | Стратегия: ${C_CYAN}%s${C_RESET}\n\n" \
         "$YOUTUBE_WS_MODE" "$(get_current_strategy)"
@@ -1467,7 +1903,6 @@ run_google_check() {
         fi
     done
 
-    # Also test up to 4 real *.googlevideo.com nodes discovered in debug log (if available)
     if [ -s "$Z2_DBG_LOG" ]; then
         local gh
         for gh in $(grep -oE 'r[r0-9]+---sn-[a-z0-9-]+\.googlevideo\.com' "$Z2_DBG_LOG" 2>/dev/null | sort -u | head -n 4); do
@@ -1483,6 +1918,268 @@ run_google_check() {
 
     echo ""
     printf "${C_GREEN}Итог Google / YouTube: %d / %d ответили успешно.${C_RESET}\n" "$ok" "$total"
+}
+
+# ==============================================================================
+# USER DOMAINS & IPS MANAGER (SMART CONFLICT DETECTION & AUTO-RESOLUTION)
+# ==============================================================================
+parse_user_entry() {
+    # Sets U_TYPE ("ip" or "domain") and U_VAL (normalized IP/CIDR or domain)
+    local raw="$1" clean
+    U_TYPE=""; U_VAL=""
+    clean=$(printf "%s" "$raw" | tr 'A-Z' 'a-z' | sed -e 's|^https\?://||' -e 's|[[:space:]]||g')
+    [ -z "$clean" ] && return 1
+
+    # Check IPv4 or IPv4/CIDR (strip :port if user typed 1.2.3.4:443)
+    case "$clean" in
+        [0-9]*.[0-9]*.[0-9]*.[0-9]*/*)
+            clean="${clean%%/*}/${clean#*/}"
+            clean=$(printf "%s" "$clean" | sed 's|/\([0-9]*\).*|/\1|')
+            if printf "%s" "$clean" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$'; then
+                U_TYPE="ip"; U_VAL="$clean"; return 0
+            fi
+            ;;
+        [0-9]*.[0-9]*.[0-9]*.[0-9]*)
+            clean="${clean%%/*}"
+            clean="${clean%%:*}"
+            if printf "%s" "$clean" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+                U_TYPE="ip"; U_VAL="${clean}/32"; return 0
+            fi
+            ;;
+    esac
+
+    clean=$(printf "%s" "$clean" | sed -e 's|/.*$||' -e 's|:.*$||' -e 's|^www\.||' -e 's|^\.||')
+    if [ -n "$clean" ] && [ "$clean" != "domain.example.abc" ]; then
+        U_TYPE="domain"; U_VAL="$clean"; return 0
+    fi
+    return 1
+}
+
+remove_exact_from_list() {
+    # $1 = file, $2 = val, $3 = placeholder
+    # Also matches bare IP without /32 if /32 is passed
+    local file="$1" val="$2" ph="$3" bare="${2%/32}"
+    [ -f "$file" ] || return 1
+    if grep -Fx "$val" "$file" >/dev/null 2>&1 || grep -Fx "$bare" "$file" >/dev/null 2>&1; then
+        grep -Fxv "$val" "$file" | grep -Fxv "$bare" > "${file}.tmp" 2>/dev/null || true
+        [ -s "${file}.tmp" ] || printf "%s\n" "$ph" > "${file}.tmp"
+        mv -f "${file}.tmp" "$file"
+        return 0
+    fi
+    return 1
+}
+
+check_builtin_exclude_hit() {
+    # Checks if domain $1 or any of its parent zones (e.g. "ru" or "microsoft.com") is in Flowseal list-exclude.txt
+    local dom="$1" ex_file="${Z2_LISTS}/list-exclude.txt"
+    [ -f "$ex_file" ] || return 1
+    local cur="$dom"
+    while [ -n "$cur" ]; do
+        if grep -Fx "$cur" "$ex_file" >/dev/null 2>&1; then
+            echo "$cur"
+            return 0
+        fi
+        case "$cur" in
+            *.*) cur="${cur#*.}" ;;
+            *)   break ;;
+        esac
+    done
+    return 1
+}
+
+add_to_user_bypass() {
+    # $1 = raw domain or IP/CIDR
+    ensure_user_lists
+    if ! parse_user_entry "$1"; then
+        printf "${C_RED}[!] Некорректный домен или IP.${C_RESET}\n"
+        return 1
+    fi
+
+    if [ "$U_TYPE" = "ip" ]; then
+        if remove_exact_from_list "${Z2_LISTS}/ipset-exclude-user.txt" "$U_VAL" "203.0.113.113/32"; then
+            printf "${C_YELLOW}[!] Конфликт решён: %s был в ваших ИСКЛЮЧЕНИЯХ — автоматически удалён оттуда.${C_RESET}\n" "$U_VAL"
+        fi
+        if ! grep -Fx "$U_VAL" "${Z2_LISTS}/ipset-general-user.txt" >/dev/null 2>&1; then
+            printf "%s\n" "$U_VAL" >> "${Z2_LISTS}/ipset-general-user.txt"
+        fi
+        silent_reapply_zapret2
+        printf "${C_GREEN}[+] IP/подсеть добавлена в приоритетный ОБХОД (User_Bypass_IPs): %s${C_RESET}\n" "$U_VAL"
+    else
+        if remove_exact_from_list "${Z2_LISTS}/list-exclude-user.txt" "$U_VAL" "domain.example.abc"; then
+            printf "${C_YELLOW}[!] Конфликт решён: '%s' был в ваших ИСКЛЮЧЕНИЯХ — автоматически удалён оттуда.${C_RESET}\n" "$U_VAL"
+        fi
+        local builtin_hit=""
+        builtin_hit=$(check_builtin_exclude_hit "$U_VAL" || true)
+        if [ -n "$builtin_hit" ]; then
+            printf "${C_CYAN}[i] Заметка: '%s' попадал под базовое исключение Flowseal ('%s'), но включён приоритетный профиль User_Bypass — обход для него БУДЕТ работать!${C_RESET}\n" \
+                "$U_VAL" "$builtin_hit"
+        fi
+        if ! grep -Fx "$U_VAL" "${Z2_LISTS}/list-general-user.txt" >/dev/null 2>&1; then
+            printf "%s\n" "$U_VAL" >> "${Z2_LISTS}/list-general-user.txt"
+        fi
+        silent_reapply_zapret2
+        printf "${C_GREEN}[+] Домен добавлен в приоритетный ОБХОД (User_Bypass_Domains): %s${C_RESET}\n" "$U_VAL"
+    fi
+}
+
+add_to_user_exclude() {
+    # $1 = raw domain or IP/CIDR
+    ensure_user_lists
+    if ! parse_user_entry "$1"; then
+        printf "${C_RED}[!] Некорректный домен или IP.${C_RESET}\n"
+        return 1
+    fi
+
+    if [ "$U_TYPE" = "ip" ]; then
+        if remove_exact_from_list "${Z2_LISTS}/ipset-general-user.txt" "$U_VAL" "203.0.113.113/32"; then
+            printf "${C_YELLOW}[!] Конфликт решён: %s был в вашем списке ОБХОДА — автоматически удалён из обхода.${C_RESET}\n" "$U_VAL"
+        fi
+        if ! grep -Fx "$U_VAL" "${Z2_LISTS}/ipset-exclude-user.txt" >/dev/null 2>&1; then
+            printf "%s\n" "$U_VAL" >> "${Z2_LISTS}/ipset-exclude-user.txt"
+        fi
+        silent_reapply_zapret2
+        printf "${C_GREEN}[+] IP/подсеть добавлена в ИСКЛЮЧЕНИЯ (идёт напрямую мимо всех профилей zapret2): %s${C_RESET}\n" "$U_VAL"
+    else
+        if remove_exact_from_list "${Z2_LISTS}/list-general-user.txt" "$U_VAL" "domain.example.abc"; then
+            printf "${C_YELLOW}[!] Конфликт решён: '%s' был в вашем списке ОБХОДА — автоматически удалён из обхода.${C_RESET}\n" "$U_VAL"
+        fi
+        if ! grep -Fx "$U_VAL" "${Z2_LISTS}/list-exclude-user.txt" >/dev/null 2>&1; then
+            printf "%s\n" "$U_VAL" >> "${Z2_LISTS}/list-exclude-user.txt"
+        fi
+        silent_reapply_zapret2
+        printf "${C_GREEN}[+] Домен добавлен в ИСКЛЮЧЕНИЯ (идёт напрямую мимо всех профилей zapret2): %s${C_RESET}\n" "$U_VAL"
+    fi
+}
+
+remove_from_user_mode() {
+    # $1 = mode ("bypass" or "exclude"), $2 = raw input
+    ensure_user_lists
+    parse_user_entry "$2" || return 1
+    if [ "$1" = "bypass" ]; then
+        if [ "$U_TYPE" = "ip" ]; then
+            remove_exact_from_list "${Z2_LISTS}/ipset-general-user.txt" "$U_VAL" "203.0.113.113/32" || true
+        else
+            remove_exact_from_list "${Z2_LISTS}/list-general-user.txt" "$U_VAL" "domain.example.abc" || true
+        fi
+    else
+        if [ "$U_TYPE" = "ip" ]; then
+            remove_exact_from_list "${Z2_LISTS}/ipset-exclude-user.txt" "$U_VAL" "203.0.113.113/32" || true
+        else
+            remove_exact_from_list "${Z2_LISTS}/list-exclude-user.txt" "$U_VAL" "domain.example.abc" || true
+        fi
+    fi
+    silent_reapply_zapret2
+    printf "${C_YELLOW}[-] Удалено: %s${C_RESET}\n" "$U_VAL"
+}
+
+print_combined_user_entries() {
+    # $1 = dom_file, $2 = ip_file
+    local dom_f="$1" ip_f="$2" i=0 line
+    while IFS= read -r line; do
+        [ -z "$line" ] || [ "$line" = "domain.example.abc" ] && continue
+        case "$line" in \#*) continue ;; esac
+        i=$((i + 1))
+        printf "  %2d. [Домен] %s\n" "$i" "$line"
+    done < "$dom_f"
+    while IFS= read -r line; do
+        [ -z "$line" ] || [ "$line" = "203.0.113.113/32" ] && continue
+        case "$line" in \#*) continue ;; esac
+        i=$((i + 1))
+        printf "  %2d. [IP]    %s\n" "$i" "$line"
+    done < "$ip_f"
+    [ "$i" -eq 0 ] && printf "  ${C_GRAY}(список пуст)${C_RESET}\n"
+}
+
+manage_user_mode_menu() {
+    # $1 = "bypass" | "exclude"
+    local mode="$1" dom_f ip_f title
+    ensure_user_lists
+    if [ "$mode" = "bypass" ]; then
+        dom_f="${Z2_LISTS}/list-general-user.txt"
+        ip_f="${Z2_LISTS}/ipset-general-user.txt"
+        title="МОЙ СПИСОК ОБХОДА DPI (ДОМЕНЫ И IP)"
+    else
+        dom_f="${Z2_LISTS}/list-exclude-user.txt"
+        ip_f="${Z2_LISTS}/ipset-exclude-user.txt"
+        title="МОЙ СПИСОК ИСКЛЮЧЕНИЙ — ПУСКАТЬ НАПРЯМУЮ (ДОМЕНЫ И IP)"
+    fi
+
+    while true; do
+        clear_screen
+        printf "${C_BOLD}${C_CYAN}=== %s ===${C_RESET}\n" "$title"
+        if [ "$mode" = "bypass" ]; then
+            printf "${C_GRAY}Приоритет выше встроенных исключений Flowseal (.ru и др.); при конфликте с вашим списком исключений запись переносится автоматически.${C_RESET}\n\n"
+        else
+            printf "${C_GRAY}Имеет наивысший приоритет над всеми профилями zapret2; при конфликте с вашим списком обхода запись автоматически удаляется из обхода.${C_RESET}\n\n"
+        fi
+
+        print_combined_user_entries "$dom_f" "$ip_f"
+
+        echo ""
+        echo "  1. Добавить домен или IP / подсеть (например: site.com, 1.2.3.4, 1.2.3.0/24)"
+        echo "  2. Удалить домен или IP / подсеть"
+        echo "  0. Назад"
+        printf "\nВыбор: "
+        local act="" raw_in=""
+        ask_input act
+        case "$act" in
+            1)
+                printf "Введите домен или IP/CIDR: "
+                ask_input raw_in
+                if [ -n "$raw_in" ]; then
+                    echo ""
+                    if [ "$mode" = "bypass" ]; then
+                        add_to_user_bypass "$raw_in" || true
+                    else
+                        add_to_user_exclude "$raw_in" || true
+                    fi
+                    pause
+                fi
+                ;;
+            2)
+                printf "Введите домен или IP/CIDR для удаления: "
+                ask_input raw_in
+                if [ -n "$raw_in" ]; then
+                    remove_from_user_mode "$mode" "$raw_in" || true
+                    sleep 1
+                fi
+                ;;
+            *) break ;;
+        esac
+    done
+}
+
+menu_user_domains() {
+    ensure_user_lists
+    while true; do
+        clear_screen
+        printf "${C_BOLD}${C_CYAN}=== МОИ ДОМЕНЫ И IP (ОБХОД И ИСКЛЮЧЕНИЯ) ===${C_RESET}\n"
+        printf "${C_GRAY}Конфликты между обходом и исключениями разрешаются автоматически.${C_RESET}\n\n"
+
+        echo "  1. Мой список ОБХОДА (домены и IP)        — пробивать через zapret2"
+        echo "  2. Мой список ИСКЛЮЧЕНИЙ (домены и IP)    — не трогать (банки, игры, свои серверы)"
+        echo "  3. Быстро добавить домен или IP в ОБХОД"
+        echo "  4. Быстро добавить домен или IP в ИСКЛЮЧЕНИЯ"
+        echo "  0. Назад"
+        printf "\nВыбор: "
+        local ch="" raw_in=""
+        ask_input ch
+        case "$ch" in
+            1) manage_user_mode_menu "bypass" ;;
+            2) manage_user_mode_menu "exclude" ;;
+            3)
+                printf "\nВведите домен или IP/CIDR для ОБХОДА: "
+                ask_input raw_in
+                [ -n "$raw_in" ] && { echo ""; add_to_user_bypass "$raw_in" || true; pause; }
+                ;;
+            4)
+                printf "\nВведите домен или IP/CIDR для ИСКЛЮЧЕНИЙ: "
+                ask_input raw_in
+                [ -n "$raw_in" ] && { echo ""; add_to_user_exclude "$raw_in" || true; pause; }
+                ;;
+            0|"") break ;;
+        esac
+    done
 }
 
 # ==============================================================================
@@ -1523,11 +2220,9 @@ probe_once() {
     P_TCP="FAIL"; P_HTTP="SKIP"; P_BYTES="0"; P_MS="0"; P_OK="0"
     [ -z "$PROBE_IP" ] && return 1
 
-    # 1. Raw TCP connect test with curl fallback for millisecond accuracy
-    local tcp_out
+    local tcp_out conn_ms
     tcp_out=$(curl -4 -sS --connect-timeout 2 --max-time 2 -o /dev/null -w '%{time_connect}' \
         "http://${PROBE_IP}:${PROBE_PORT}" 2>/dev/null || true)
-    local conn_ms
     conn_ms=$(printf "%s" "$tcp_out" | awk '{printf "%d", ($1 + 0) * 1000}')
     if [ "${conn_ms:-0}" -gt 0 ] 2>/dev/null; then
         P_TCP="OK"
@@ -1556,7 +2251,6 @@ EOF
         esac
     fi
 
-    # 2. HTTP/TLS check on web ports
     case "$PROBE_PORT" in
         80|443|8080|8443|2053|2083|2087|2096)
             local url_proto="https" out code
@@ -1665,6 +2359,14 @@ run_probe_target() {
         printf "3. Игровая (GameFilter=all+stun) | %-5s | %-9s | %7sB | %4s мс\n" "$g_tcp" "$g_http" "$g_bytes" "$g_ms"
     fi
 
+    # Restore previous state first before optional user action
+    GAME_FILTER_MODE="$saved_gf"
+    IPSET_MODE="$saved_ip"
+    GAME_UDP_STRATEGY="$saved_gudp"
+    ACTIVE_STRATEGY="$saved_strat"
+    save_settings
+    restore_zapret2_uci "$saved_uci" "$was_running"
+
     echo ""
     local rec=""
     if [ "$d_tcp" = "FAIL" ] && [ "$n_tcp" = "FAIL" ] && [ "$g_tcp" = "FAIL" ]; then
@@ -1686,57 +2388,38 @@ run_probe_target() {
         fi
     elif [ "$d_ok" = "1" ] && [ "$n_ok" = "0" ] && [ "$g_ok" = "0" ]; then
         rec="exclude"
-        printf "${C_YELLOW}Рекомендация: напрямую работает, а zapret2 мешает! Стоит добавить в исключения.${C_RESET}\n"
+        printf "${C_YELLOW}Рекомендация: напрямую работает, а zapret2 мешает! Добавьте '%s' в список исключений.${C_RESET}\n" "$PROBE_HOST"
     else
         printf "${C_RED}Диагноз: ответ не получен ни в одном режиме. Попробуйте подобрать другую основную стратегию.${C_RESET}\n"
     fi
 
-    local apply_choice=""
-    if [ "$interactive" = "1" ] && [ -n "$rec" ]; then
+    if [ "$interactive" = "1" ]; then
         echo ""
-        case "$rec" in
-            game)
-                printf "Оставить ИГРОВУЮ стратегию (GameFilter=all, stun_d2, IPSet=any)? [y/N]: "
-                ask_input apply_choice
-                if is_yes "$apply_choice"; then
-                    rm -f "$saved_uci"
+        echo "  Действия с проверенным адресом:"
+        [ "$rec" = "game" ]   && echo "    1. Включить ИГРОВУЮ стратегию (GameFilter=all, stun_d2, IPSet=any)"
+        [ "$rec" = "normal" ] && echo "    1. Включить ОБЫЧНУЮ стратегию (GameFilter=disabled, IPSet=any)"
+        printf "    2. Добавить '%s' в мой список ОБХОДА\n" "$PROBE_HOST"
+        printf "    3. Добавить '%s' в мой список ИСКЛЮЧЕНИЙ (не трогать через zapret2)\n" "$PROBE_HOST"
+        echo "    0. Ничего не менять"
+        printf "  Выбор: "
+        local act=""
+        ask_input act
+        case "$act" in
+            1)
+                if [ "$rec" = "game" ]; then
                     GAME_FILTER_MODE="all"; GAME_UDP_STRATEGY="stun_d2"; IPSET_MODE="any"
-                    save_settings
-                    printf "${C_GREEN}[OK] Игровая стратегия оставлена активной.${C_RESET}\n"
-                    return 0
-                fi
-                ;;
-            normal)
-                printf "Применить ОБЫЧНУЮ стратегию (GameFilter=disabled, IPSet=any)? [y/N]: "
-                ask_input apply_choice
-                if is_yes "$apply_choice"; then
-                    rm -f "$saved_uci"
+                    silent_reapply_zapret2
+                    printf "${C_GREEN}[OK] Игровая стратегия включена.${C_RESET}\n"
+                elif [ "$rec" = "normal" ]; then
                     GAME_FILTER_MODE="disabled"; IPSET_MODE="any"
                     silent_reapply_zapret2
-                    printf "${C_GREEN}[OK] Обычная стратегия применена.${C_RESET}\n"
-                    return 0
+                    printf "${C_GREEN}[OK] Обычная стратегия включена.${C_RESET}\n"
                 fi
                 ;;
-            exclude)
-                if [ "$PROBE_IS_IP" = "0" ]; then
-                    printf "Добавить '%s' в исключения (list-exclude-user.txt)? [y/N]: " "$PROBE_HOST"
-                    ask_input apply_choice
-                    if is_yes "$apply_choice"; then
-                        ensure_user_lists
-                        grep -Fx "$PROBE_HOST" "${Z2_LISTS}/list-exclude-user.txt" >/dev/null 2>&1 || \
-                            printf "%s\n" "$PROBE_HOST" >> "${Z2_LISTS}/list-exclude-user.txt"
-                    fi
-                fi
-                ;;
+            2) add_to_user_bypass "$PROBE_HOST" || true ;;
+            3) add_to_user_exclude "$PROBE_HOST" || true ;;
         esac
     fi
-
-    GAME_FILTER_MODE="$saved_gf"
-    IPSET_MODE="$saved_ip"
-    GAME_UDP_STRATEGY="$saved_gudp"
-    ACTIVE_STRATEGY="$saved_strat"
-    save_settings
-    restore_zapret2_uci "$saved_uci" "$was_running"
 }
 
 menu_probe_target() {
@@ -1804,11 +2487,30 @@ auto_setup_all() {
 
     if [ "${best_score:-0}" -lt 8 ] 2>/dev/null; then
         printf "\n${C_YELLOW}[*] В быстром наборе лучший результат %s/9 — проверяю остальные стратегии...${C_RESET}\n" "${best_score:-0}"
-        run_bench_batch "$list_file" "$results_file" "$test_list" 1
+        grep '^general' "$list_file" > "${CACHE_DIR}/all_general.list"
+        run_bench_batch "${CACHE_DIR}/all_general.list" "$results_file" "$test_list" 1
         sort -nr "$results_file" > "$sorted_file"
         best_score=$(head -n 1 "$sorted_file" | cut -d'|' -f2)
         best_ms=$(head -n 1 "$sorted_file" | cut -d'|' -f3)
         best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f4)
+    fi
+
+    # If no single strategy hit 9/9, try assembling a Hybrid strategy from the best per-service winners!
+    if [ "${best_score:-0}" -lt 9 ] 2>/dev/null && select_category_winners "$sorted_file"; then
+        if [ "$HYB_YT_STRAT" != "$HYB_DC_STRAT" ] || [ "$HYB_DC_STRAT" != "$HYB_WEB_STRAT" ]; then
+            printf "\n${C_CYAN}[*] Ни одна одиночная не выбила 9/9 — пробую собрать гибрид из лучших блоков...${C_RESET}\n"
+            if generate_hybrid_bat "$HYB_YT_STRAT" "$HYB_DC_STRAT" "$HYB_WEB_STRAT" && convert_and_apply_bat "$HYBRID_STRAT_NAME" 1; then
+                local h_row h_sc h_ms
+                h_row=$(eval_one_strategy "$HYBRID_STRAT_NAME")
+                h_sc=$(printf "%s" "$h_row" | cut -d'|' -f2)
+                h_ms=$(printf "%s" "$h_row" | cut -d'|' -f3)
+                if [ "${h_sc:-0}" -gt "${best_score:-0}" ] 2>/dev/null; then
+                    best_strat="$HYBRID_STRAT_NAME"
+                    best_score="$h_sc"
+                    best_ms="$h_ms"
+                fi
+            fi
+        fi
     fi
 
     echo ""
@@ -1824,28 +2526,30 @@ auto_setup_all() {
 }
 
 # ==============================================================================
-# SUBMENU 3: TESTS & DIAGNOSTICS
+# SUBMENU 3: TESTS, HYBRID BUILDER & DIAGNOSTICS
 # ==============================================================================
 menu_tests_and_diagnostics() {
     while true; do
         clear_screen
-        printf "${C_BOLD}${C_CYAN}=== ТЕСТЫ И ДИАГНОСТИКА ===${C_RESET}\n"
+        printf "${C_BOLD}${C_CYAN}=== ТЕСТЫ, ГИБРИД И ДИАГНОСТИКА ===${C_RESET}\n"
         printf "  Стратегия: ${C_CYAN}%s${C_RESET} | GameFilter: ${C_CYAN}%s(%s)${C_RESET} | YT: ${C_CYAN}%s${C_RESET}\n\n" \
             "$(get_current_strategy)" "$GAME_FILTER_MODE" "${GAME_UDP_STRATEGY:-stun_d2}" "$YOUTUBE_WS_MODE"
 
         echo "  1. Тест и рейтинг стратегий Flowseal (быстрый 8 шт. / полный все)"
-        echo "  2. Тест игр (EU-узлы, высокие порты, UDP STUN, ICMP)"
-        echo "  3. Автоподбор лучшего режима Game Filter для игр"
-        echo "  4. Проверить подключение к своему IP или домену (напрямую vs обычная vs игровая)"
-        echo "  5. Проверить сервисы Google и видеосерверы *.googlevideo.com"
-        echo "  6. Диагностика роутера (FakeIP, fw4 offload, nftables, память)"
+        printf "  ${C_CYAN}2. Собрать СВОЮ гибридную стратегию (лучшее для YouTube + Discord + CDN)${C_RESET}\n"
+        echo "  3. Тест игр (EU-узлы, высокие порты, UDP STUN, ICMP)"
+        echo "  4. Автоподбор лучшего режима Game Filter для игр"
+        echo "  5. Проверить свой IP или домен (+ добавить в обход или исключения)"
+        echo "  6. Проверить сервисы Google и видеосерверы *.googlevideo.com"
+        echo "  7. Диагностика роутера (FakeIP, fw4 offload, nftables, память)"
         echo "  0. Назад"
         printf "\nВыбор: "
         local ch=""
         ask_input ch
         case "$ch" in
             1) run_benchmark_menu ;;
-            2)
+            2) menu_hybrid_builder ;;
+            3)
                 clear_screen
                 printf "${C_BOLD}Выполняю тест игровой связности...${C_RESET}\n\n"
                 run_games_check 0
@@ -1854,10 +2558,10 @@ menu_tests_and_diagnostics() {
                 fi
                 pause
                 ;;
-            3) auto_tune_game_filter; pause ;;
-            4) menu_probe_target ;;
-            5) clear_screen; run_google_check; pause ;;
-            6) run_diagnostics; pause ;;
+            4) auto_tune_game_filter; pause ;;
+            5) menu_probe_target ;;
+            6) clear_screen; run_google_check; pause ;;
+            7) run_diagnostics; pause ;;
             0|"") break ;;
         esac
     done
@@ -1931,7 +2635,7 @@ menu_settings() {
                 echo "    2) ws-disorder   — wssize + multidisorder"
                 echo "    3) ws-disorder2  — wssize + multidisorder2"
                 echo "    4) ws-fake       — wssize + fake + multidisorder"
-                echo "    5) disabled      — использовать стандартный профиль из .bat"
+                echo "    5) disabled      — использовать только профиль из .bat"
                 printf "  Выбор: "
                 ask_input sub
                 case "$sub" in
@@ -1992,85 +2696,6 @@ menu_settings() {
                     silent_reapply_zapret2
                 fi
                 ;;
-            0|"") break ;;
-        esac
-    done
-}
-
-# ==============================================================================
-# SUBMENU 5: USER DOMAINS MANAGER
-# ==============================================================================
-normalize_domain() {
-    printf "%s" "$1" | tr 'A-Z' 'a-z' | sed -e 's|^https\?://||' -e 's|/.*$||' -e 's|:.*$||' -e 's|^www\.||' -e 's|[[:space:]]||g'
-}
-
-manage_one_user_list() {
-    local file="$1" title="$2"
-    ensure_user_lists
-    while true; do
-        clear_screen
-        printf "${C_BOLD}%s${C_RESET}\n" "$title"
-        printf "${C_GRAY}Файл: %s${C_RESET}\n\n" "$file"
-        local i=0 line
-        while IFS= read -r line; do
-            [ -z "$line" ] && continue
-            [ "$line" = "domain.example.abc" ] && continue
-            case "$line" in \#*) continue ;; esac
-            i=$((i + 1))
-            printf "  %2d. %s\n" "$i" "$line"
-        done < "$file"
-        [ "$i" -eq 0 ] && printf "  ${C_GRAY}(список пуст)${C_RESET}\n"
-
-        echo ""
-        echo "  1. Добавить домен"
-        echo "  2. Удалить домен"
-        echo "  0. Назад"
-        printf "Выбор: "
-        local act="" raw_dom="" dom=""
-        ask_input act
-        case "$act" in
-            1)
-                printf "Введите домен (например, example.com): "
-                ask_input raw_dom
-                dom=$(normalize_domain "$raw_dom")
-                if [ -n "$dom" ] && ! grep -Fx "$dom" "$file" >/dev/null 2>&1; then
-                    printf "%s\n" "$dom" >> "$file"
-                    silent_reapply_zapret2
-                    printf "${C_GREEN}[+] Добавлен: %s${C_RESET}\n" "$dom"
-                    sleep 1
-                fi
-                ;;
-            2)
-                printf "Введите домен для удаления: "
-                ask_input raw_dom
-                dom=$(normalize_domain "$raw_dom")
-                if [ -n "$dom" ]; then
-                    grep -Fxv "$dom" "$file" > "${file}.tmp" 2>/dev/null || true
-                    [ -s "${file}.tmp" ] || printf "domain.example.abc\n" > "${file}.tmp"
-                    mv -f "${file}.tmp" "$file"
-                    silent_reapply_zapret2
-                    printf "${C_YELLOW}[-] Удалён: %s${C_RESET}\n" "$dom"
-                    sleep 1
-                fi
-                ;;
-            *) break ;;
-        esac
-    done
-}
-
-menu_user_domains() {
-    while true; do
-        clear_screen
-        printf "${C_BOLD}${C_CYAN}=== МОИ ДОМЕНЫ (ОБХОД И ИСКЛЮЧЕНИЯ) ===${C_RESET}\n\n"
-        echo "  1. Домены для ОБХОДА DPI       (list-general-user.txt)"
-        echo "  2. Домены-ИСКЛЮЧЕНИЯ           (list-exclude-user.txt — банки, RU-сайты)"
-        echo "  0. Назад"
-        printf "\nВыбор: "
-        local ch=""
-        ask_input ch
-        case "$ch" in
-            1) manage_one_user_list "${Z2_LISTS}/list-general-user.txt" "Свои домены для обхода DPI" ;;
-            2) manage_one_user_list "${Z2_LISTS}/list-exclude-user.txt" "Свои домены-исключения (не трогать DPI)" ;;
             0|"") break ;;
         esac
     done
@@ -2214,10 +2839,10 @@ show_menu() {
         printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n"
 
         printf "  ${C_GREEN}1. Автоматическая настройка (в 1 клик: установка + подбор лучшей)${C_RESET}\n"
-        echo "  2. Выбрать стратегию Flowseal (ручной выбор из списка)"
-        echo "  3. Тесты и диагностика (рейтинг стратегий, игры, Google, IP/домен)"
+        echo "  2. Выбрать стратегию (Flowseal или собранная гибридная)"
+        echo "  3. Тесты, сборка своей гибридной стратегии и диагностика"
         echo "  4. Настройки обхода и игр (GameFilter, IPSet, YouTube, TTL, Offload)"
-        echo "  5. Мои домены (свой список обхода и исключений)"
+        echo "  5. Мои домены и IP (список обхода и список исключений)"
         echo "  6. Сервис и обновления (обновить листы, бэкап, zapret2, z2flow)"
         echo "  0. Выход"
         printf "${C_CYAN}============================================================${C_RESET}\n"
@@ -2243,9 +2868,12 @@ load_settings
 
 case "${1:-}" in
     --auto)          auto_setup_all ;;
+    --hybrid)        run_hybrid_cli "${2:-quick}" ;;
     --games)         ensure_assets_present >/dev/null && run_games_check 0 ;;
     --google)        ensure_assets_present >/dev/null && run_google_check ;;
     --probe)         ensure_assets_present >/dev/null && run_probe_target "${2:-}" 0 ;;
+    --add-bypass)    add_to_user_bypass "${2:-}" ;;
+    --add-exclude)   add_to_user_exclude "${2:-}" ;;
     --update-assets) update_flowseal_assets && silent_reapply_zapret2 ;;
     --doctor)        run_diagnostics ;;
     --list)          ensure_assets_present >/dev/null && cat "${CACHE_DIR}/strategies.list" ;;
