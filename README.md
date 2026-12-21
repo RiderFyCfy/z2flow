@@ -1,4 +1,4 @@
-# z2flow v2.6 — Flowseal → OpenWrt zapret2 Manager & Hybrid Builder
+# z2flow v2.7 — Flowseal → OpenWrt zapret2 Manager & Hybrid Builder
 
 Компактный консольный менеджер, конструктор гибридных стратегий и конвертер [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) для роутеров OpenWrt на базе [1andrevich/zapret2-openwrt](https://github.com/1andrevich/zapret2-openwrt) (`nfqws2`).
 
@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z
 
 ### Локальная установка команды `z2flow`
 
-В меню выберите **`6. Сервис и обновления` → `5. Установить / обновить команду 'z2flow'`** — после этого менеджер запускается короткой командой:
+В меню выберите **`6. Сервис и обновления` → `6. Установить / обновить команду 'z2flow'`** — после этого менеджер запускается короткой командой:
 
 ```sh
 z2flow
@@ -44,7 +44,12 @@ z2flow
 
 ---
 
-## Возможности v2.6
+## Возможности v2.7
+
+- **Базовый список исключений напрямую из вашего репозитория GitHub (`zapret-hosts-user-exclude.txt`):**
+  - автоматически скачивается и обновляется при синхронизации (`п. 1`, `п. 6 -> п. 1`, `п. 6 -> п. 2` или `z2flow --update-exclude`);
+  - при недоступности GitHub используется резервный `list-exclude.txt` из архива Flowseal;
+  - ваши личные добавления через **`п. 5`** (`list-general-user.txt` / `list-exclude-user.txt`) сохраняются и имеют приоритет.
 
 - **Конструктор СВОЕЙ гибридной стратегии (`custom (HYBRID BEST).bat`, `п. 3 -> п. 2` или `--hybrid`):**
   - во время теста стратегий `z2flow` отдельно замеряет успешность и скорость (в мс) по 3 независимым направлениям: **YouTube/Google**, **Discord (Web + CDN + файлы + голос)** и **Сайты / CDN >16 КБ / EU-серверы**;
@@ -77,6 +82,7 @@ z2flow --doctor                         # Диагностика роутера 
 z2flow --status                         # Статус zapret2, стратегии, YouTube, TTL и Offloading
 z2flow --list                           # Список доступных стратегий (включая гибридную)
 z2flow --update-assets                  # Синхронизировать стратегии, листы, .bin и Lua одним архивом
+z2flow --update-exclude                 # Обновить только список исключений из репозитория z2flow
 z2flow --apply "general (EXP).bat"      # Сконвертировать и применить конкретную стратегию
 ```
 

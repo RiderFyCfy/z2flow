@@ -1,11 +1,12 @@
 #!/bin/sh
-# z2flow v2.5 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
+# z2flow v2.7 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
 # Works on OpenWrt BusyBox ash (apk & opkg), zero GitHub API rate-limit issues, no Python/jq required.
 
 set -u
 
-Z2FLOW_VERSION="2.6"
+Z2FLOW_VERSION="2.7"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
+USER_EXCLUDE_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/zapret-hosts-user-exclude.txt"
 
 FLOWSEAL_REPO="Flowseal/zapret-discord-youtube"
 FLOWSEAL_BRANCH="main"
@@ -593,6 +594,20 @@ build_sorted_strategy_list() {
     [ -s "$list_file" ]
 }
 
+update_exclude_from_repo() {
+    mkdir -p "$Z2_LISTS"
+    local tmp_ex="${CACHE_DIR}/repo_exclude.txt"
+    if http_get "$USER_EXCLUDE_URL" "$tmp_ex" 2>/dev/null && [ -s "$tmp_ex" ]; then
+        tr -d '\r' < "$tmp_ex" | sed -e 's/^[[:space:]]*//;s/[[:space:]]*$//' -e '/^$/d' > "${Z2_LISTS}/list-exclude.txt"
+        rm -f "$tmp_ex"
+        printf "  ${C_GREEN}OK${C_RESET} Исключения z2flow (%s строк) <- GitHub\n" "$(wc -l < "${Z2_LISTS}/list-exclude.txt")"
+        return 0
+    fi
+    rm -f "$tmp_ex"
+    printf "  ${C_YELLOW}[!] Не удалось скачать %s${C_RESET}\n" "$USER_EXCLUDE_URL"
+    return 1
+}
+
 update_flowseal_assets() {
     require_zapret2_installed || return 1
     init_dirs
@@ -670,9 +685,16 @@ EOF
     for lst in list-general.txt list-google.txt list-exclude.txt ipset-exclude.txt; do
         if [ -f "${src_root}/lists/${lst}" ]; then
             tr -d '\r' < "${src_root}/lists/${lst}" > "${Z2_LISTS}/${lst}"
-            printf "  ${C_GREEN}OK${C_RESET} lists/%s (%s строк)\n" "$lst" "$(wc -l < "${Z2_LISTS}/${lst}")"
+            [ "$lst" != "list-exclude.txt" ] && \
+                printf "  ${C_GREEN}OK${C_RESET} lists/%s (%s строк)\n" "$lst" "$(wc -l < "${Z2_LISTS}/${lst}")"
         fi
     done
+
+    # Prefer curated exclude list from z2flow GitHub repository (fallback to Flowseal's list-exclude.txt)
+    if ! update_exclude_from_repo; then
+        [ -f "${Z2_LISTS}/list-exclude.txt" ] && \
+            printf "  ${C_YELLOW}FALLBACK${C_RESET} lists/list-exclude.txt (%s строк) из Flowseal\n" "$(wc -l < "${Z2_LISTS}/list-exclude.txt")"
+    fi
 
     local loaded_ipset
     loaded_ipset=$(ipset_loaded_path)
@@ -2815,17 +2837,19 @@ menu_service() {
 
         printf "${C_BOLD}${C_CYAN}=== СЕРВИС, ОБНОВЛЕНИЯ И БЭКАП ===${C_RESET}\n\n"
         echo "  1. Обновить стратегии, листы, фейки и Lua-скрипты Flowseal"
-        echo "  2. Перезапустить службу zapret2"
-        echo "  3. Бэкап / Восстановление конфигурации"
-        printf "  4. Пакет zapret2 [%s] — Установить / Обновить / Удалить\n" "$z2_label"
-        echo "  5. Установить / обновить команду 'z2flow' в /usr/bin/z2flow"
+        echo "  2. Обновить только список исключений с GitHub (z2flow)"
+        echo "  3. Перезапустить службу zapret2"
+        echo "  4. Бэкап / Восстановление конфигурации"
+        printf "  5. Пакет zapret2 [%s] — Установить / Обновить / Удалить\n" "$z2_label"
+        echo "  6. Установить / обновить команду 'z2flow' в /usr/bin/z2flow"
         echo "  0. Назад"
         printf "\nВыбор: "
         local ch=""
         ask_input ch
         case "$ch" in
             1) clear_screen; update_flowseal_assets && silent_reapply_zapret2; pause ;;
-            2)
+            2) clear_screen; update_exclude_from_repo && silent_reapply_zapret2; pause ;;
+            3)
                 clear_screen
                 if is_zapret2_installed; then
                     /opt/zapret2/sync_config.sh >/dev/null 2>&1
@@ -2836,9 +2860,9 @@ menu_service() {
                 fi
                 pause
                 ;;
-            3) menu_backup_restore ;;
-            4) menu_install_remove_zapret2 ;;
-            5) install_self_binary; pause ;;
+            4) menu_backup_restore ;;
+            5) menu_install_remove_zapret2 ;;
+            6) install_self_binary; pause ;;
             0|"") break ;;
         esac
     done
@@ -2911,6 +2935,7 @@ case "${1:-}" in
     --add-bypass)    add_to_user_bypass "${2:-}" ;;
     --add-exclude)   add_to_user_exclude "${2:-}" ;;
     --update-assets) update_flowseal_assets && silent_reapply_zapret2 ;;
+    --update-exclude) update_exclude_from_repo && silent_reapply_zapret2 ;;
     --doctor)        run_diagnostics ;;
     --list)          ensure_assets_present >/dev/null && cat "${CACHE_DIR}/strategies.list" ;;
     --apply)         ensure_assets_present && convert_and_apply_bat "${2:-}" 0 ;;
