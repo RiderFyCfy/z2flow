@@ -875,8 +875,16 @@ ${yws_fixer}
         return 1
     fi
 
-    local cur_offload
+    local cur_offload cur_dbg cur_dbg_max cur_dbg_file
     cur_offload=$(uci -q get zapret2.config.FLOWOFFLOAD 2>/dev/null || echo "hardware")
+    cur_dbg=$(uci -q get zapret2.config.DAEMON_LOG_ENABLE 2>/dev/null || echo "0")
+    cur_dbg_max=$(uci -q get zapret2.config.DAEMON_LOG_SIZE_MAX 2>/dev/null || echo "2000")
+    cur_dbg_file=$(uci -q get zapret2.config.DAEMON_LOG_FILE 2>/dev/null || echo "/tmp/zapret2+<DAEMON_NAME>+<DAEMON_IDNUM>+<DAEMON_CFGNAME>.log")
+
+    local dbg_opt=""
+    if [ "$cur_dbg" = "1" ]; then
+        dbg_opt="--debug=@/tmp/zapret2+nfqws2+1+config.log"
+    fi
 
     {
         cat <<EOF
@@ -893,9 +901,9 @@ config main 'config'
 	option MODE_FILTER 'none'
 	option DISABLE_CUSTOM '1'
 	option WS_USER 'daemon'
-	option DAEMON_LOG_ENABLE '0'
-	option DAEMON_LOG_SIZE_MAX '2000'
-	option DAEMON_LOG_FILE '/tmp/zapret2+<DAEMON_NAME>+<DAEMON_IDNUM>+<DAEMON_CFGNAME>.log'
+	option DAEMON_LOG_ENABLE '${cur_dbg}'
+	option DAEMON_LOG_SIZE_MAX '${cur_dbg_max}'
+	option DAEMON_LOG_FILE '${cur_dbg_file}'
 	option AUTOHOSTLIST_INCOMING_MAXSEQ '4096'
 	option AUTOHOSTLIST_RETRANS_MAXSEQ '32768'
 	option AUTOHOSTLIST_RETRANS_RESET '1'
@@ -919,6 +927,7 @@ config main 'config'
 	option NFQWS2_PORTS_UDP_KEEPALIVE '0'
 	option NFQWS2_OPT '
 EOF
+        [ -n "$dbg_opt" ] && printf "%s\n" "$dbg_opt"
         cat "$out_opt"
         printf "'\n"
     } > "$Z2_UCI"
