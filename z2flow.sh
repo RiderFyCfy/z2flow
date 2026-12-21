@@ -1,10 +1,10 @@
 #!/bin/sh
-# z2flow v2.7 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
+# z2flow v2.8 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
 # Works on OpenWrt BusyBox ash (apk & opkg), zero GitHub API rate-limit issues, no Python/jq required.
 
 set -u
 
-Z2FLOW_VERSION="2.7"
+Z2FLOW_VERSION="2.8"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 USER_EXCLUDE_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/zapret-hosts-user-exclude.txt"
 
@@ -19,7 +19,14 @@ ZAPRET2_API="https://api.github.com/repos/1andrevich/zapret2-openwrt/releases/la
 Z2_DIR="/opt/zapret2"
 Z2_LUA="${Z2_DIR}/lua"
 Z2_FAKE="${Z2_DIR}/files/fake/flowseal"
-Z2_LISTS="${Z2_DIR}/ipset/flowseal"
+Z2_IPSET="${Z2_DIR}/ipset"
+Z2_LISTS="${Z2_IPSET}/flowseal"
+
+# Standard OpenWrt zapret2 user list paths (shared with LuCI)
+USER_HOSTS_FILE="${Z2_IPSET}/zapret-hosts-user.txt"
+USER_HOSTS_EXCL_FILE="${Z2_IPSET}/zapret-hosts-user-exclude.txt"
+USER_IP_FILE="${Z2_IPSET}/zapret-ip-user.txt"
+USER_IP_EXCL_FILE="${Z2_IPSET}/zapret-ip-user-exclude.txt"
 Z2_UCI="/etc/config/zapret2"
 Z2_DBG_LOG="/tmp/zapret2+nfqws2+1+config.log"
 
@@ -116,7 +123,7 @@ ipset_loaded_path() {
 init_dirs() {
     mkdir -p "$STATE_DIR" "$CACHE_DIR"
     is_low_flash || mkdir -p "$BACKUP_DIR"
-    [ -d "$Z2_DIR" ] && mkdir -p "$Z2_LUA" "$Z2_FAKE" "$Z2_LISTS"
+    [ -d "$Z2_DIR" ] && mkdir -p "$Z2_LUA" "$Z2_FAKE" "$Z2_IPSET" "$Z2_LISTS"
 }
 
 load_settings() {
@@ -511,12 +518,28 @@ menu_install_remove_zapret2() {
 # ==============================================================================
 # USER LISTS, CONFLICT RESOLUTION & TARBALL SYNC
 # ==============================================================================
+migrate_legacy_user_list() {
+    # $1 = legacy_path, $2 = new_path, $3 = placeholder
+    local old_f="$1" new_f="$2" ph="$3"
+    if [ ! -e "$new_f" ]; then
+        if [ -f "$old_f" ]; then
+            awk -v ph="$ph" '
+                { gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+                $0 == "" || $0 ~ /^#/ || $0 == ph { next }
+                { print }
+            ' "$old_f" > "$new_f"
+        else
+            : > "$new_f"
+        fi
+    fi
+}
+
 ensure_user_lists() {
-    mkdir -p "$Z2_LISTS"
-    [ -f "${Z2_LISTS}/list-general-user.txt" ]  || printf "domain.example.abc\n" > "${Z2_LISTS}/list-general-user.txt"
-    [ -f "${Z2_LISTS}/ipset-general-user.txt" ] || printf "203.0.113.113/32\n"   > "${Z2_LISTS}/ipset-general-user.txt"
-    [ -f "${Z2_LISTS}/list-exclude-user.txt" ]  || printf "domain.example.abc\n" > "${Z2_LISTS}/list-exclude-user.txt"
-    [ -f "${Z2_LISTS}/ipset-exclude-user.txt" ] || printf "203.0.113.113/32\n"   > "${Z2_LISTS}/ipset-exclude-user.txt"
+    mkdir -p "$Z2_IPSET" "$Z2_LISTS"
+    migrate_legacy_user_list "${Z2_LISTS}/list-general-user.txt"  "$USER_HOSTS_FILE"      "domain.example.abc"
+    migrate_legacy_user_list "${Z2_LISTS}/list-exclude-user.txt"  "$USER_HOSTS_EXCL_FILE" "domain.example.abc"
+    migrate_legacy_user_list "${Z2_LISTS}/ipset-general-user.txt" "$USER_IP_FILE"         "203.0.113.113/32"
+    migrate_legacy_user_list "${Z2_LISTS}/ipset-exclude-user.txt" "$USER_IP_EXCL_FILE"    "203.0.113.113/32"
 }
 
 list_has_real_entries() {
@@ -595,12 +618,12 @@ build_sorted_strategy_list() {
 }
 
 update_exclude_from_repo() {
-    mkdir -p "$Z2_LISTS"
+    mkdir -p "$Z2_IPSET"
     local tmp_ex="${CACHE_DIR}/repo_exclude.txt"
     if http_get "$USER_EXCLUDE_URL" "$tmp_ex" 2>/dev/null && [ -s "$tmp_ex" ]; then
-        tr -d '\r' < "$tmp_ex" | sed -e 's/^[[:space:]]*//;s/[[:space:]]*$//' -e '/^$/d' > "${Z2_LISTS}/list-exclude.txt"
+        tr -d '\r' < "$tmp_ex" | sed -e 's/^[[:space:]]*//;s/[[:space:]]*$//' -e '/^$/d' > "$USER_HOSTS_EXCL_FILE"
         rm -f "$tmp_ex"
-        printf "  ${C_GREEN}OK${C_RESET} Исключения z2flow (%s строк) <- GitHub\n" "$(wc -l < "${Z2_LISTS}/list-exclude.txt")"
+        printf "  ${C_GREEN}OK${C_RESET} %s (%s строк) <- GitHub\n" "$USER_HOSTS_EXCL_FILE" "$(wc -l < "$USER_HOSTS_EXCL_FILE")"
         return 0
     fi
     rm -f "$tmp_ex"
@@ -682,18 +705,19 @@ EOF
     printf "  ${C_GREEN}OK${C_RESET} Фейковые .bin: %d шт.\n" "$bin_count"
 
     local lst
-    for lst in list-general.txt list-google.txt list-exclude.txt ipset-exclude.txt; do
+    for lst in list-general.txt list-google.txt ipset-exclude.txt; do
         if [ -f "${src_root}/lists/${lst}" ]; then
             tr -d '\r' < "${src_root}/lists/${lst}" > "${Z2_LISTS}/${lst}"
-            [ "$lst" != "list-exclude.txt" ] && \
-                printf "  ${C_GREEN}OK${C_RESET} lists/%s (%s строк)\n" "$lst" "$(wc -l < "${Z2_LISTS}/${lst}")"
+            printf "  ${C_GREEN}OK${C_RESET} lists/%s (%s строк)\n" "$lst" "$(wc -l < "${Z2_LISTS}/${lst}")"
         fi
     done
 
-    # Prefer curated exclude list from z2flow GitHub repository (fallback to Flowseal's list-exclude.txt)
+    # Prefer curated exclude list from z2flow GitHub repository -> /opt/zapret2/ipset/zapret-hosts-user-exclude.txt
     if ! update_exclude_from_repo; then
-        [ -f "${Z2_LISTS}/list-exclude.txt" ] && \
-            printf "  ${C_YELLOW}FALLBACK${C_RESET} lists/list-exclude.txt (%s строк) из Flowseal\n" "$(wc -l < "${Z2_LISTS}/list-exclude.txt")"
+        if [ ! -s "$USER_HOSTS_EXCL_FILE" ] && [ -f "${src_root}/lists/list-exclude.txt" ]; then
+            tr -d '\r' < "${src_root}/lists/list-exclude.txt" > "$USER_HOSTS_EXCL_FILE"
+            printf "  ${C_YELLOW}FALLBACK${C_RESET} %s (%s строк) из Flowseal\n" "$USER_HOSTS_EXCL_FILE" "$(wc -l < "$USER_HOSTS_EXCL_FILE")"
+        fi
     fi
 
     local loaded_ipset
@@ -772,8 +796,8 @@ convert_and_apply_bat() {
     apply_ipset_mode_file
 
     local has_user_dom=0 has_user_ip=0
-    list_has_real_entries "${Z2_LISTS}/list-general-user.txt" "domain.example.abc" && has_user_dom=1
-    list_has_real_entries "${Z2_LISTS}/ipset-general-user.txt" "203.0.113.113/32" && has_user_ip=1
+    list_has_real_entries "$USER_HOSTS_FILE" "domain.example.abc" && has_user_dom=1
+    list_has_real_entries "$USER_IP_FILE" "203.0.113.113/32" && has_user_ip=1
 
     local gf_tcp="12" gf_udp="12" ports_tcp="80,443,2053,2083,2087,2096,8443" ports_udp="443,19294-19344,50000-50100"
     case "$GAME_FILTER_MODE" in
@@ -802,8 +826,8 @@ convert_and_apply_bat() {
 --lua-desync=wssize:wsize=1:scale=1"
     fi
 
-    local u_excl="--hostlist-exclude=${Z2_LISTS}/list-exclude-user.txt
---ipset-exclude=${Z2_LISTS}/ipset-exclude-user.txt"
+    local u_excl="--hostlist-exclude=${USER_HOSTS_EXCL_FILE}
+--ipset-exclude=${USER_IP_EXCL_FILE}"
 
     case "$YOUTUBE_WS_MODE" in
         hostfakesplit)
@@ -853,6 +877,10 @@ ${ws_tail}
     awk \
         -v comment="$safe_comment" \
         -v z2_lists="${Z2_LISTS}/" \
+        -v u_hosts="$USER_HOSTS_FILE" \
+        -v u_hosts_excl="$USER_HOSTS_EXCL_FILE" \
+        -v u_ip="$USER_IP_FILE" \
+        -v u_ip_excl="$USER_IP_EXCL_FILE" \
         -v z2_fake="${Z2_FAKE}/" \
         -v z2_lua="${Z2_LUA}/" \
         -v gf_tcp="$gf_tcp" \
@@ -867,30 +895,42 @@ ${ws_tail}
         -v has_user_dom="$has_user_dom" \
         -v has_user_ip="$has_user_ip" \
     '
-    function emit_line(ln,    n, i, parts) {
+    function emit_line(ln,    n, i, parts, tok) {
         n = split(ln, parts, /[ \t]+/)
         for (i = 1; i <= n; i++) {
-            if (parts[i] != "") print parts[i]
+            tok = parts[i]
+            if (tok == "") continue
+            if (tok == "--hostlist-exclude=" u_hosts_excl || tok == "--ipset-exclude=" u_ip_excl) {
+                if (seen_excl[tok]++) continue
+            }
+            print tok
         }
     }
+    function reset_profile_state() {
+        proto = "tcp"
+        cur_name = ""
+        delete seen_excl
+    }
     function flush_buffered_domain_tls(    j) {
-        # Emit high-priority User_Bypass profiles BEFORE Domain_TLS so user bypass overrides built-in Flowseal list-exclude.txt (e.g. .ru),
-        # while STILL respecting user exclusions (list-exclude-user.txt & ipset-exclude-user.txt)!
+        # Emit high-priority User_Bypass profiles BEFORE Domain_TLS so user entries in zapret-hosts-user.txt
+        # override zone exclusions (e.g. "ru") in zapret-hosts-user-exclude.txt; z2flow --add-exclude automatically
+        # removes exact conflicts from zapret-hosts-user.txt.
         if (has_user_dom == 1 && dtls_desync_n > 0) {
             print "--name=User_Bypass_Domains"
             print "--filter-tcp=80,443"
-            print "--hostlist=" z2_lists "list-general-user.txt"
-            print "--hostlist-exclude=" z2_lists "list-exclude-user.txt"
-            print "--ipset-exclude=" z2_lists "ipset-exclude-user.txt"
+            print "--hostlist=" u_hosts
+            print "--ipset-exclude=" z2_lists "ipset-exclude.txt"
+            print "--ipset-exclude=" u_ip_excl
             for (j = 1; j <= dtls_desync_n; j++) print dtls_desync[j]
             print "--new"
         }
         if (has_user_ip == 1 && dtls_desync_n > 0) {
             print "--name=User_Bypass_IPs"
             print "--filter-tcp=80,443,8443"
-            print "--ipset=" z2_lists "ipset-general-user.txt"
-            print "--hostlist-exclude=" z2_lists "list-exclude-user.txt"
-            print "--ipset-exclude=" z2_lists "ipset-exclude-user.txt"
+            print "--ipset=" u_ip
+            print "--hostlist-exclude=" u_hosts_excl
+            print "--ipset-exclude=" z2_lists "ipset-exclude.txt"
+            print "--ipset-exclude=" u_ip_excl
             for (j = 1; j <= dtls_desync_n; j++) print dtls_desync[j]
             print "--new"
         }
@@ -925,18 +965,22 @@ ${ws_tail}
             if ($0 == "--new") {
                 if (skip_mode == "emit_new") print "--new"
                 skip_mode = ""
-                proto = "tcp"
-                cur_name = ""
+                reset_profile_state()
             }
             next
         }
 
         if ($0 == "%YoutubeWSProfile%") {
             if (yws_profile != "") print yws_profile
-            proto = "tcp"
+            reset_profile_state()
             next
         }
 
+        gsub(/%LISTS%list-general-user\.txt/, u_hosts)
+        gsub(/%LISTS%list-exclude-user\.txt/, u_hosts_excl)
+        gsub(/%LISTS%list-exclude\.txt/, u_hosts_excl)
+        gsub(/%LISTS%ipset-general-user\.txt/, u_ip)
+        gsub(/%LISTS%ipset-exclude-user\.txt/, u_ip_excl)
         gsub(/%LISTS%/, z2_lists)
         gsub(/%BIN%/, z2_fake)
         gsub(/%LUA%/, z2_lua)
@@ -952,8 +996,7 @@ ${ws_tail}
 
         if ($0 ~ /^--new$/) {
             if (in_dtls) flush_buffered_domain_tls()
-            proto = "tcp"
-            cur_name = ""
+            reset_profile_state()
             print "--new"
             next
         }
@@ -1000,8 +1043,10 @@ ${ws_tail}
             print "--name=" name
             # Ensure Youtube and Discord_Media also respect user exclusions
             if (name == "Youtube" || name == "Discord_Media") {
-                print "--hostlist-exclude=" z2_lists "list-exclude-user.txt"
-                print "--ipset-exclude=" z2_lists "ipset-exclude-user.txt"
+                print "--hostlist-exclude=" u_hosts_excl
+                print "--ipset-exclude=" u_ip_excl
+                seen_excl["--hostlist-exclude=" u_hosts_excl] = 1
+                seen_excl["--ipset-exclude=" u_ip_excl] = 1
             }
             next
         }
@@ -1419,7 +1464,7 @@ generate_hybrid_bat() {
 --ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="%LISTS%ipset-exclude-user.txt" ^
 --new ^
 --template=h ^
---hostlist-exclude="%LISTS%list-exclude.txt" --hostlist-exclude="%LISTS%list-exclude-user.txt" ^
+--hostlist-exclude="%LISTS%list-exclude-user.txt" ^
 --import=i ^
 --new ^
 %YoutubeWSProfile% ^
@@ -2014,13 +2059,12 @@ parse_user_entry() {
 }
 
 remove_exact_from_list() {
-    # $1 = file, $2 = val, $3 = placeholder
-    # Also matches bare IP without /32 if /32 is passed
-    local file="$1" val="$2" ph="$3" bare="${2%/32}"
+    # $1 = file, $2 = val
+    # Also matches bare IP without /32 if /32 is passed; leaves empty file clean when last entry is removed
+    local file="$1" val="$2" bare="${2%/32}"
     [ -f "$file" ] || return 1
     if grep -Fx "$val" "$file" >/dev/null 2>&1 || grep -Fx "$bare" "$file" >/dev/null 2>&1; then
-        grep -Fxv "$val" "$file" | grep -Fxv "$bare" > "${file}.tmp" 2>/dev/null || true
-        [ -s "${file}.tmp" ] || printf "%s\n" "$ph" > "${file}.tmp"
+        grep -Fxv "$val" "$file" | grep -Fxv "$bare" > "${file}.tmp" 2>/dev/null || : > "${file}.tmp"
         mv -f "${file}.tmp" "$file"
         return 0
     fi
@@ -2028,8 +2072,8 @@ remove_exact_from_list() {
 }
 
 check_builtin_exclude_hit() {
-    # Checks if domain $1 or any of its parent zones (e.g. "ru" or "microsoft.com") is in Flowseal list-exclude.txt
-    local dom="$1" ex_file="${Z2_LISTS}/list-exclude.txt"
+    # Checks if domain $1 or any of its parent zones (e.g. "ru" or "microsoft.com") is in zapret-hosts-user-exclude.txt
+    local dom="$1" ex_file="$USER_HOSTS_EXCL_FILE"
     [ -f "$ex_file" ] || return 1
     local cur="$dom"
     while [ -n "$cur" ]; do
@@ -2054,29 +2098,29 @@ add_to_user_bypass() {
     fi
 
     if [ "$U_TYPE" = "ip" ]; then
-        if remove_exact_from_list "${Z2_LISTS}/ipset-exclude-user.txt" "$U_VAL" "203.0.113.113/32"; then
+        if remove_exact_from_list "$USER_IP_EXCL_FILE" "$U_VAL"; then
             printf "${C_YELLOW}[!] Конфликт решён: %s был в ваших ИСКЛЮЧЕНИЯХ — автоматически удалён оттуда.${C_RESET}\n" "$U_VAL"
         fi
-        if ! grep -Fx "$U_VAL" "${Z2_LISTS}/ipset-general-user.txt" >/dev/null 2>&1; then
-            printf "%s\n" "$U_VAL" >> "${Z2_LISTS}/ipset-general-user.txt"
+        if ! grep -Fx "$U_VAL" "$USER_IP_FILE" >/dev/null 2>&1; then
+            printf "%s\n" "$U_VAL" >> "$USER_IP_FILE"
         fi
         silent_reapply_zapret2
-        printf "${C_GREEN}[+] IP/подсеть добавлена в приоритетный ОБХОД (User_Bypass_IPs): %s${C_RESET}\n" "$U_VAL"
+        printf "${C_GREEN}[+] IP/подсеть добавлена в приоритетный ОБХОД (%s): %s${C_RESET}\n" "$USER_IP_FILE" "$U_VAL"
     else
-        if remove_exact_from_list "${Z2_LISTS}/list-exclude-user.txt" "$U_VAL" "domain.example.abc"; then
-            printf "${C_YELLOW}[!] Конфликт решён: '%s' был в ваших ИСКЛЮЧЕНИЯХ — автоматически удалён оттуда.${C_RESET}\n" "$U_VAL"
+        if remove_exact_from_list "$USER_HOSTS_EXCL_FILE" "$U_VAL"; then
+            printf "${C_YELLOW}[!] Конфликт решён: '%s' был в ИСКЛЮЧЕНИЯХ — автоматически удалён оттуда.${C_RESET}\n" "$U_VAL"
         fi
         local builtin_hit=""
         builtin_hit=$(check_builtin_exclude_hit "$U_VAL" || true)
         if [ -n "$builtin_hit" ]; then
-            printf "${C_CYAN}[i] Заметка: '%s' попадал под базовое исключение Flowseal ('%s'), но включён приоритетный профиль User_Bypass — обход для него БУДЕТ работать!${C_RESET}\n" \
+            printf "${C_CYAN}[i] Заметка: '%s' попадал под общее исключение ('%s'), но включён приоритетный профиль User_Bypass — обход для него БУДЕТ работать!${C_RESET}\n" \
                 "$U_VAL" "$builtin_hit"
         fi
-        if ! grep -Fx "$U_VAL" "${Z2_LISTS}/list-general-user.txt" >/dev/null 2>&1; then
-            printf "%s\n" "$U_VAL" >> "${Z2_LISTS}/list-general-user.txt"
+        if ! grep -Fx "$U_VAL" "$USER_HOSTS_FILE" >/dev/null 2>&1; then
+            printf "%s\n" "$U_VAL" >> "$USER_HOSTS_FILE"
         fi
         silent_reapply_zapret2
-        printf "${C_GREEN}[+] Домен добавлен в приоритетный ОБХОД (User_Bypass_Domains): %s${C_RESET}\n" "$U_VAL"
+        printf "${C_GREEN}[+] Домен добавлен в приоритетный ОБХОД (%s): %s${C_RESET}\n" "$USER_HOSTS_FILE" "$U_VAL"
     fi
 }
 
@@ -2089,23 +2133,23 @@ add_to_user_exclude() {
     fi
 
     if [ "$U_TYPE" = "ip" ]; then
-        if remove_exact_from_list "${Z2_LISTS}/ipset-general-user.txt" "$U_VAL" "203.0.113.113/32"; then
+        if remove_exact_from_list "$USER_IP_FILE" "$U_VAL"; then
             printf "${C_YELLOW}[!] Конфликт решён: %s был в вашем списке ОБХОДА — автоматически удалён из обхода.${C_RESET}\n" "$U_VAL"
         fi
-        if ! grep -Fx "$U_VAL" "${Z2_LISTS}/ipset-exclude-user.txt" >/dev/null 2>&1; then
-            printf "%s\n" "$U_VAL" >> "${Z2_LISTS}/ipset-exclude-user.txt"
+        if ! grep -Fx "$U_VAL" "$USER_IP_EXCL_FILE" >/dev/null 2>&1; then
+            printf "%s\n" "$U_VAL" >> "$USER_IP_EXCL_FILE"
         fi
         silent_reapply_zapret2
-        printf "${C_GREEN}[+] IP/подсеть добавлена в ИСКЛЮЧЕНИЯ (идёт напрямую мимо всех профилей zapret2): %s${C_RESET}\n" "$U_VAL"
+        printf "${C_GREEN}[+] IP/подсеть добавлена в ИСКЛЮЧЕНИЯ (%s): %s${C_RESET}\n" "$USER_IP_EXCL_FILE" "$U_VAL"
     else
-        if remove_exact_from_list "${Z2_LISTS}/list-general-user.txt" "$U_VAL" "domain.example.abc"; then
+        if remove_exact_from_list "$USER_HOSTS_FILE" "$U_VAL"; then
             printf "${C_YELLOW}[!] Конфликт решён: '%s' был в вашем списке ОБХОДА — автоматически удалён из обхода.${C_RESET}\n" "$U_VAL"
         fi
-        if ! grep -Fx "$U_VAL" "${Z2_LISTS}/list-exclude-user.txt" >/dev/null 2>&1; then
-            printf "%s\n" "$U_VAL" >> "${Z2_LISTS}/list-exclude-user.txt"
+        if ! grep -Fx "$U_VAL" "$USER_HOSTS_EXCL_FILE" >/dev/null 2>&1; then
+            printf "%s\n" "$U_VAL" >> "$USER_HOSTS_EXCL_FILE"
         fi
         silent_reapply_zapret2
-        printf "${C_GREEN}[+] Домен добавлен в ИСКЛЮЧЕНИЯ (идёт напрямую мимо всех профилей zapret2): %s${C_RESET}\n" "$U_VAL"
+        printf "${C_GREEN}[+] Домен добавлен в ИСКЛЮЧЕНИЯ (%s): %s${C_RESET}\n" "$USER_HOSTS_EXCL_FILE" "$U_VAL"
     fi
 }
 
@@ -2115,15 +2159,15 @@ remove_from_user_mode() {
     parse_user_entry "$2" || return 1
     if [ "$1" = "bypass" ]; then
         if [ "$U_TYPE" = "ip" ]; then
-            remove_exact_from_list "${Z2_LISTS}/ipset-general-user.txt" "$U_VAL" "203.0.113.113/32" || true
+            remove_exact_from_list "$USER_IP_FILE" "$U_VAL" || true
         else
-            remove_exact_from_list "${Z2_LISTS}/list-general-user.txt" "$U_VAL" "domain.example.abc" || true
+            remove_exact_from_list "$USER_HOSTS_FILE" "$U_VAL" || true
         fi
     else
         if [ "$U_TYPE" = "ip" ]; then
-            remove_exact_from_list "${Z2_LISTS}/ipset-exclude-user.txt" "$U_VAL" "203.0.113.113/32" || true
+            remove_exact_from_list "$USER_IP_EXCL_FILE" "$U_VAL" || true
         else
-            remove_exact_from_list "${Z2_LISTS}/list-exclude-user.txt" "$U_VAL" "domain.example.abc" || true
+            remove_exact_from_list "$USER_HOSTS_EXCL_FILE" "$U_VAL" || true
         fi
     fi
     silent_reapply_zapret2
@@ -2153,12 +2197,12 @@ manage_user_mode_menu() {
     local mode="$1" dom_f ip_f title
     ensure_user_lists
     if [ "$mode" = "bypass" ]; then
-        dom_f="${Z2_LISTS}/list-general-user.txt"
-        ip_f="${Z2_LISTS}/ipset-general-user.txt"
+        dom_f="$USER_HOSTS_FILE"
+        ip_f="$USER_IP_FILE"
         title="МОЙ СПИСОК ОБХОДА DPI (ДОМЕНЫ И IP)"
     else
-        dom_f="${Z2_LISTS}/list-exclude-user.txt"
-        ip_f="${Z2_LISTS}/ipset-exclude-user.txt"
+        dom_f="$USER_HOSTS_EXCL_FILE"
+        ip_f="$USER_IP_EXCL_FILE"
         title="МОЙ СПИСОК ИСКЛЮЧЕНИЙ — ПУСКАТЬ НАПРЯМУЮ (ДОМЕНЫ И IP)"
     fi
 
@@ -2781,7 +2825,7 @@ menu_backup_restore() {
             local ts file
             ts=$(date +%Y%m%d_%H%M%S)
             file="${bdir}/zapret2_${ts}.tar.gz"
-            tar -czf "$file" /etc/config/zapret2 /etc/z2flow /opt/zapret2/lua/flowseal-blobs.lua /opt/zapret2/lua/wssize-*.lua /opt/zapret2/files/fake/flowseal /opt/zapret2/ipset/flowseal 2>/dev/null || \
+            tar -czf "$file" /etc/config/zapret2 /etc/z2flow /opt/zapret2/lua/flowseal-blobs.lua /opt/zapret2/lua/wssize-*.lua /opt/zapret2/files/fake/flowseal /opt/zapret2/ipset/flowseal "$USER_HOSTS_FILE" "$USER_HOSTS_EXCL_FILE" "$USER_IP_FILE" "$USER_IP_EXCL_FILE" 2>/dev/null || \
                 tar -czf "$file" /etc/config/zapret2 /etc/z2flow 2>/dev/null
             printf "${C_GREEN}[OK] Бэкап сохранён: %s${C_RESET}\n" "$file"
             pause
