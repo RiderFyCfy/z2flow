@@ -1,4 +1,4 @@
-# z2flow v2.5 — Flowseal → OpenWrt zapret2 Manager & Hybrid Builder
+# z2flow v2.6 — Flowseal → OpenWrt zapret2 Manager & Hybrid Builder
 
 Компактный консольный менеджер, конструктор гибридных стратегий и конвертер [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) для роутеров OpenWrt на базе [1andrevich/zapret2-openwrt](https://github.com/1andrevich/zapret2-openwrt) (`nfqws2`).
 
@@ -44,7 +44,7 @@ z2flow
 
 ---
 
-## Возможности v2.5
+## Возможности v2.6
 
 - **Конструктор СВОЕЙ гибридной стратегии (`custom (HYBRID BEST).bat`, `п. 3 -> п. 2` или `--hybrid`):**
   - во время теста стратегий `z2flow` отдельно замеряет успешность и скорость (в мс) по 3 независимым направлениям: **YouTube/Google**, **Discord (Web + CDN + файлы + голос)** и **Сайты / CDN >16 КБ / EU-серверы**;

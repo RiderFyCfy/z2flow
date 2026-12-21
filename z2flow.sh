@@ -4,7 +4,7 @@
 
 set -u
 
-Z2FLOW_VERSION="2.5"
+Z2FLOW_VERSION="2.6"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 
 FLOWSEAL_REPO="Flowseal/zapret-discord-youtube"
@@ -1284,7 +1284,7 @@ eval_one_strategy() {
     local eu_ms=0
     if test_one_url "https://fsn1-speed.hetzner.com/" 100; then
         eu_ms=$((eu_ms + LAST_TEST_MS))
-        if test_one_url "https://mirror.nl.leaseweb.net/" 100; then
+        if test_one_url "https://mirror.nl.leaseweb.net/" 100 || test_one_url "https://mirror.nl.leaseweb.net/" 100; then
             eu_ms=$((eu_ms + LAST_TEST_MS))
             ok=$((ok+1)); web_ok=$((web_ok+1)); detail="${detail}EU+ "
             total_ms=$((total_ms + eu_ms / 2)); web_ms=$((web_ms + eu_ms / 2))
@@ -1405,8 +1405,16 @@ EOF
         # 1. Domain Quic from WEB winner
         awk -v t='--name="Domain Quic"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$web_f"
 
-        # 2. Discord Voice & Discord Media from DISCORD winner
-        awk -v t='--name="Discord Voice"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$dc_f"
+        # 2. Discord Voice (prefer extended anti-5000ms RTP voice block if dc_f lacks payload=unknown) & Discord Media
+        local voice_src="$dc_f"
+        if ! grep -q "payload=unknown" "$dc_f" 2>/dev/null; then
+            if grep -q "payload=unknown" "$web_f" 2>/dev/null && grep -q 'name="Discord Voice"' "$web_f" 2>/dev/null; then
+                voice_src="$web_f"
+            elif [ -s "${sdir}/general (EXP).bat" ]; then
+                voice_src="${sdir}/general (EXP).bat"
+            fi
+        fi
+        awk -v t='--name="Discord Voice"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$voice_src"
         awk -v t='--name="Discord Media"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$dc_f"
 
         # 3. Googlevideo (if present) & Youtube from YOUTUBE winner
@@ -1437,6 +1445,7 @@ EOF
 select_category_winners() {
     # Reads $1 (results_file) and sets:
     # HYB_YT_STRAT, HYB_YT_INFO, HYB_DC_STRAT, HYB_DC_INFO, HYB_WEB_STRAT, HYB_WEB_INFO
+    # Prioritizes: 1) max category score, 2) overall strategy stability (tot_ok * 1500ms weight so broken 4/9 strategies don't displace 9/9 strategies on random DNS jitter), 3) fastest category ms
     local res_file="$1"
     local winners
     winners=$(awk -F'|' '
@@ -1447,13 +1456,13 @@ select_category_winners() {
             dc_ok  = $8 + 0; dc_ms  = $9 + 0
             wb_ok  = $10 + 0; wb_ms = $11 + 0
 
-            yt_k = yt_ok * 100000000 - yt_ms * 100 + tot_ok
-            dc_k = dc_ok * 100000000 - dc_ms * 100 + tot_ok
-            wb_k = wb_ok * 100000000 - wb_ms * 100 + tot_ok
+            yt_k = yt_ok * 100000000 + tot_ok * 150000 - yt_ms * 100
+            dc_k = dc_ok * 100000000 + tot_ok * 150000 - dc_ms * 100
+            wb_k = wb_ok * 100000000 + tot_ok * 150000 - wb_ms * 100
 
-            if (yt_st == "" || yt_k > best_yt_k) { best_yt_k = yt_k; yt_st = st; yt_inf = yt_ok "/2, " yt_ms " мс" }
-            if (dc_st == "" || dc_k > best_dc_k) { best_dc_k = dc_k; dc_st = st; dc_inf = dc_ok "/3, " dc_ms " мс" }
-            if (wb_st == "" || wb_k > best_wb_k) { best_wb_k = wb_k; wb_st = st; wb_inf = wb_ok "/4, " wb_ms " мс" }
+            if (yt_st == "" || yt_k > best_yt_k) { best_yt_k = yt_k; yt_st = st; yt_inf = yt_ok "/2, " yt_ms " мс, общий " tot_ok "/9" }
+            if (dc_st == "" || dc_k > best_dc_k) { best_dc_k = dc_k; dc_st = st; dc_inf = dc_ok "/3, " dc_ms " мс, общий " tot_ok "/9" }
+            if (wb_st == "" || wb_k > best_wb_k) { best_wb_k = wb_k; wb_st = st; wb_inf = wb_ok "/4, " wb_ms " мс, общий " tot_ok "/9" }
         }
         END {
             printf "%s|%s\n%s|%s\n%s|%s\n", yt_st, yt_inf, dc_st, dc_inf, wb_st, wb_inf
@@ -1477,11 +1486,21 @@ assemble_and_test_hybrid() {
         return 1
     fi
 
+    local top_row top_sc top_ms top_st
+    top_row=$(awk -F'|' '$5 != "CRASH" && $4 !~ /^custom/ { print; exit }' "$res_file")
+    top_sc=$(printf "%s" "$top_row" | cut -d'|' -f2)
+    top_ms=$(printf "%s" "$top_row" | cut -d'|' -f3)
+    top_st=$(printf "%s" "$top_row" | cut -d'|' -f4)
+
     echo ""
     printf "${C_BOLD}${C_CYAN}=== СБОРКА СВОЕЙ ГИБРИДНОЙ СТРАТЕГИИ: %s ===${C_RESET}\n" "$HYBRID_STRAT_NAME"
     printf "  • YouTube и Google:         из ${C_GREEN}%-32s${C_RESET} [%s]\n" "$HYB_YT_STRAT" "$HYB_YT_INFO"
     printf "  • Discord (Web/CDN/Голос):  из ${C_GREEN}%-32s${C_RESET} [%s]\n" "$HYB_DC_STRAT" "$HYB_DC_INFO"
-    printf "  • Сайты, CDN >16КБ, EU/Игры: из ${C_GREEN}%-32s${C_RESET} [%s]\n\n" "$HYB_WEB_STRAT" "$HYB_WEB_INFO"
+    printf "  • Сайты, CDN >16КБ, EU/Игры: из ${C_GREEN}%-32s${C_RESET} [%s]\n" "$HYB_WEB_STRAT" "$HYB_WEB_INFO"
+    if [ "$HYB_YT_STRAT" = "$HYB_DC_STRAT" ] && [ "$HYB_DC_STRAT" = "$HYB_WEB_STRAT" ]; then
+        printf "  ${C_CYAN}[i] '%s' победила сразу во всех 3 группах — собираю усиленный профиль на её базе.${C_RESET}\n" "$HYB_YT_STRAT"
+    fi
+    echo ""
 
     if ! generate_hybrid_bat "$HYB_YT_STRAT" "$HYB_DC_STRAT" "$HYB_WEB_STRAT"; then
         printf "${C_RED}[!] Ошибка генерации файла %s.${C_RESET}\n" "$HYBRID_STRAT_NAME"
@@ -1494,10 +1513,27 @@ assemble_and_test_hybrid() {
         return 1
     fi
 
-    local h_row h_sc h_ms
+    local h_row h_sc h_ms h_yt h_dc h_wb
     h_row=$(eval_one_strategy "$HYBRID_STRAT_NAME")
     h_sc=$(printf "%s" "$h_row" | cut -d'|' -f2)
     h_ms=$(printf "%s" "$h_row" | cut -d'|' -f3)
+    h_yt=$(printf "%s" "$h_row" | cut -d'|' -f6)
+    h_dc=$(printf "%s" "$h_row" | cut -d'|' -f8)
+    h_wb=$(printf "%s" "$h_row" | cut -d'|' -f10)
+
+    # Self-healing check: if hybrid regressed below top single strategy on any block, replace regressed block and re-verify
+    if [ -n "$top_st" ] && [ "${h_sc:-0}" -lt "${top_sc:-0}" ] 2>/dev/null; then
+        printf "${C_YELLOW}[*] Довожу гибрид до максимума (%s/9 -> %s/9): заменяю просевший блок на '%s'...${C_RESET}\n" \
+            "$h_sc" "$top_sc" "$top_st"
+        [ "${h_yt:-0}" -lt 2 ] 2>/dev/null && HYB_YT_STRAT="$top_st"
+        [ "${h_dc:-0}" -lt 3 ] 2>/dev/null && HYB_DC_STRAT="$top_st"
+        [ "${h_wb:-0}" -lt 4 ] 2>/dev/null && HYB_WEB_STRAT="$top_st"
+        if generate_hybrid_bat "$HYB_YT_STRAT" "$HYB_DC_STRAT" "$HYB_WEB_STRAT" && convert_and_apply_bat "$HYBRID_STRAT_NAME" 1; then
+            h_row=$(eval_one_strategy "$HYBRID_STRAT_NAME")
+            h_sc=$(printf "%s" "$h_row" | cut -d'|' -f2)
+            h_ms=$(printf "%s" "$h_row" | cut -d'|' -f3)
+        fi
+    fi
 
     echo ""
     if [ "$auto_apply" = "1" ]; then
