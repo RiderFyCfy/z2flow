@@ -1,10 +1,10 @@
 #!/bin/sh
-# z2flow v2.8 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
+# z2flow v2.10 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
 # Works on OpenWrt BusyBox ash (apk & opkg), zero GitHub API rate-limit issues, no Python/jq required.
 
 set -u
 
-Z2FLOW_VERSION="2.8"
+Z2FLOW_VERSION="2.10"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 USER_EXCLUDE_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/zapret-hosts-user-exclude.txt"
 
@@ -37,6 +37,8 @@ STRAT_CACHE_FLASH="${STATE_DIR}/strategies"
 STRAT_CACHE_RAM="${CACHE_DIR}/strategies"
 BACKUP_DIR="/root/z2flow_backups"
 HYBRID_STRAT_NAME="custom (HYBRID BEST).bat"
+BC2_STRAT_NAME="custom (BLOCKCHECK2).bat"
+BC2_BIN="/opt/zapret2/blockcheck2.sh"
 
 # Colors
 C_RESET="\033[0m"
@@ -816,6 +818,9 @@ convert_and_apply_bat() {
             ;;
     esac
 
+    local is_bc2=0
+    [ "$strat_name" = "$BC2_STRAT_NAME" ] && is_bc2=1
+
     local yws_opts="" yws_profile="" yws_extra_init="" yws_fixer="--lua-desync=wssize_fixer:wsize=1:scale=1"
     if ! grep -q "wssize_fixer" "${Z2_LUA}/wssize-retry.lua" 2>/dev/null && [ -f "${Z2_LUA}/wssize-compensate.lua" ]; then
         yws_extra_init="--lua-init=@${Z2_LUA}/wssize-compensate.lua
@@ -829,6 +834,7 @@ convert_and_apply_bat() {
     local u_excl="--hostlist-exclude=${USER_HOSTS_EXCL_FILE}
 --ipset-exclude=${USER_IP_EXCL_FILE}"
 
+    if [ "$is_bc2" = "0" ]; then
     case "$YOUTUBE_WS_MODE" in
         hostfakesplit)
             # Dedicated *.googlevideo.com PAWS profile (works on 3-hop local GGC + remote CDN) while preserving .bat Youtube block
@@ -870,12 +876,14 @@ ${ws_tail}
 --new"
             ;;
     esac
+    fi
 
     local safe_comment
     safe_comment=$(printf "Flowseal_%s" "$strat_name" | sed -e 's/\.bat$//' -e 's/[^A-Za-z0-9_.-]/_/g')
 
     awk \
         -v comment="$safe_comment" \
+        -v is_bc2="$is_bc2" \
         -v z2_lists="${Z2_LISTS}/" \
         -v u_hosts="$USER_HOSTS_FILE" \
         -v u_hosts_excl="$USER_HOSTS_EXCL_FILE" \
@@ -1017,7 +1025,7 @@ ${ws_tail}
                 next
             }
 
-            if (name == "GameFilter_UDP" && game_udp_strat == "stun_d2") {
+            if (is_bc2 == "0" && name == "GameFilter_UDP" && game_udp_strat == "stun_d2") {
                 skip_mode = "emit_new"
                 print "--name=GameFilter_UDP"
                 print "--filter-udp=" gf_udp
@@ -1067,7 +1075,7 @@ ${ws_tail}
             $0 = $0 ":repeats=4"
         }
 
-        if ($0 ~ /^--lua-desync=fake:/ && $0 !~ /ip_ttl=/ && $0 !~ /ip_autottl=/) {
+        if (is_bc2 == "0" && $0 ~ /^--lua-desync=fake:/ && $0 !~ /ip_ttl=/ && $0 !~ /ip_autottl=/) {
             if (ttl_mode == "ttl5") {
                 $0 = $0 ":ip_ttl=5"
             } else if (ttl_mode == "custom") {
@@ -1836,6 +1844,1139 @@ menu_hybrid_builder() {
         printf "${C_YELLOW}[*] Восстановлена предыдущая конфигурация (%s).${C_RESET}\n" "${saved_strat:-предыдущая}"
     fi
     pause
+}
+
+# ==============================================================================
+# EXPERIMENTAL: BLOCKCHECK2 ISP-TAILORED STRATEGY BUILDER & CUSTOM TARGET PROBE
+# ==============================================================================
+bc2_cleanup() {
+    killall -TERM z2bc_run.sh blockcheck2.sh >/dev/null 2>&1 || true
+    rm -f /tmp/z2bc_run.sh /tmp/z2bc_cands_*.txt /tmp/z2bc_out_*.log /tmp/z2bc_verify.txt 2>/dev/null || true
+    rm -rf /opt/zapret2/blockcheck2.d/z2flow_deep 2>/dev/null || true
+    local t
+    for t in $(nft list tables 2>/dev/null | awk '$2=="inet" && $3 ~ /blockcheck|zapret2_block/ {print $3}'); do
+        nft delete table inet "$t" >/dev/null 2>&1 || true
+    done
+}
+
+bc2_prepare_wrapper() {
+    if [ ! -f "$BC2_BIN" ]; then
+        printf "${C_RED}[!] Не найден %s — переустановите zapret2.${C_RESET}\n" "$BC2_BIN"
+        return 1
+    fi
+    # Patch a temp copy so we never modify /opt/zapret2/blockcheck2.sh or Tachyon:
+    # 1) Pin ZAPRET_BASE=/opt/zapret2
+    # 2) Use DESYNC_MARK=0x40000000 (avoids collision with TachyonTable's 0x10000000 mark!)
+    # 3) Load flowseal-blobs.lua if present so both built-in and Flowseal blob strategies can be tested
+    local blob_inject=""
+    if [ -f "${Z2_LUA}/flowseal-blobs.lua" ]; then
+        blob_inject="--blob=zero4:0x00000000 --lua-init=@${Z2_LUA}/flowseal-blobs.lua "
+    fi
+    sed \
+        -e 's|^ZAPRET_BASE=.*|ZAPRET_BASE=/opt/zapret2|' \
+        -e 's|^DESYNC_MARK=0x10000000|DESYNC_MARK=0x40000000|' \
+        -e "s|--lua-init=@\"\$ZAPRET_BASE/lua/zapret-antidpi.lua\" \"\$@\"|--lua-init=@\"\$ZAPRET_BASE/lua/zapret-antidpi.lua\" ${blob_inject}\"\$@\"|" \
+        "$BC2_BIN" > /tmp/z2bc_run.sh
+    chmod +x /tmp/z2bc_run.sh 2>/dev/null || true
+}
+
+bc2_write_candidates() {
+    # $1 = out_file, $2 = group (youtube | discord | cdn | games | target | http)
+    local out_f="$1" grp="$2" has_blobs=0
+    [ -f "${Z2_LUA}/flowseal-blobs.lua" ] && has_blobs=1
+    : > "$out_f"
+    case "$grp" in
+        youtube)
+            cat >> "$out_f" <<'EOF'
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=4
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:midhost=midsld:ip_id=zero:repeats=4
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=4
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:ip_ttl=3:ip_id=zero:repeats=4
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:ip_ttl=4:ip_id=zero:repeats=4
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:ip_ttl=5:ip_id=zero:repeats=4
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-600000:ip_id=zero:repeats=4 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=6 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_ttl=4:ip_id=zero:repeats=6 --lua-desync=multisplit:pos=1,midsld:ip_id=zero
+--payload=tls_client_hello --lua-desync=wssize:wsize=1:scale=6 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero
+--payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld:seqovl=1
+--payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld
+EOF
+            if [ "$has_blobs" = "1" ]; then
+                cat >> "$out_f" <<'EOF'
+--payload=tls_client_hello --lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero
+--payload=tls_client_hello --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=4:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=480:seqovl_pattern=stun2
+EOF
+            fi
+            ;;
+        discord)
+            if [ "$has_blobs" = "1" ]; then
+                cat >> "$out_f" <<'EOF'
+--payload=tls_client_hello --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=4:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=480:seqovl_pattern=stun2
+--payload=tls_client_hello --lua-desync=fake:blob=tls_google:tcp_ts=-600000:repeats=8:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google
+--payload=tls_client_hello --lua-desync=fake:blob=tls_sochi_park:tcp_ts=-600000:repeats=5:ip_ttl=5 --lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=5:ip_ttl=5 --lua-desync=hostfakesplit:host=mail.ru:tcp_ts=-600000:repeats=5
+EOF
+            fi
+            cat >> "$out_f" <<'EOF'
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1,midsld
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_seq=-10000:tcp_ack=-66000:repeats=6 --lua-desync=multidisorder:pos=1,midsld
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_ttl=5:repeats=6 --lua-desync=multidisorder:pos=1,midsld
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=4
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:ip_ttl=4:repeats=4
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_ttl=4:repeats=4 --lua-desync=multisplit:pos=1:seqovl=1
+--payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld
+--payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld
+EOF
+            ;;
+        cdn)
+            if [ "$has_blobs" = "1" ]; then
+                cat >> "$out_f" <<'EOF'
+--payload=tls_client_hello --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=4:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=480:seqovl_pattern=stun2
+--payload=tls_client_hello --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum
+--payload=tls_client_hello --lua-desync=fake:blob=tls_google:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google
+EOF
+            fi
+            cat >> "$out_f" <<'EOF'
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=4
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:ip_ttl=5:repeats=4
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1,midsld
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_seq=-10000:tcp_ack=-66000:repeats=6 --lua-desync=multidisorder:pos=1,midsld
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_ttl=4:repeats=6 --lua-desync=multidisorder:pos=1,midsld
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_ttl=5:repeats=6 --lua-desync=multisplit:pos=1,midsld
+--payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld:seqovl=1
+--payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld
+--payload=tls_client_hello --lua-desync=multisplit:pos=2,midsld
+EOF
+            ;;
+        games)
+            if [ "$has_blobs" = "1" ]; then
+                cat >> "$out_f" <<'EOF'
+--payload=tls_client_hello --lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum
+--payload=tls_client_hello --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=4:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=480:seqovl_pattern=stun2
+--payload=tls_client_hello --lua-desync=fake:blob=tls_google:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google
+EOF
+            fi
+            cat >> "$out_f" <<'EOF'
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=4
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:ip_ttl=5:repeats=4
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1,midsld
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_seq=-10000:tcp_ack=-66000:repeats=6 --lua-desync=multidisorder:pos=1,midsld
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_ttl=5:repeats=6 --lua-desync=multidisorder:pos=1,midsld
+--payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld:seqovl=1
+--payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld
+--payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld
+EOF
+            ;;
+        target)
+            if [ "$has_blobs" = "1" ]; then
+                cat >> "$out_f" <<'EOF'
+--payload=tls_client_hello --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=4:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=480:seqovl_pattern=stun2
+--payload=tls_client_hello --lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum
+--payload=tls_client_hello --lua-desync=fake:blob=tls_google:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google
+--payload=tls_client_hello --lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero
+EOF
+            fi
+            cat >> "$out_f" <<'EOF'
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=4
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:ip_ttl=4:ip_id=zero:repeats=4
+--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:ip_ttl=5:ip_id=zero:repeats=4
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1,midsld
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_seq=-10000:tcp_ack=-66000:repeats=6 --lua-desync=multidisorder:pos=1,midsld
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_ttl=4:repeats=6 --lua-desync=multidisorder:pos=1
+--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_ttl=5:repeats=6 --lua-desync=multidisorder:pos=1,midsld
+--payload=tls_client_hello --lua-desync=wssize:wsize=1:scale=6 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero
+--payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld:seqovl=1
+--payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld
+--payload=tls_client_hello --lua-desync=multisplit:pos=1
+--payload=tls_client_hello --lua-desync=multisplit:pos=2
+EOF
+            ;;
+        http)
+            cat >> "$out_f" <<'EOF'
+--payload=http_req --lua-desync=multisplit:pos=method+2
+--payload=http_req --lua-desync=multisplit:pos=host,midsld
+--payload=http_req --lua-desync=multidisorder:pos=method+2
+--payload=http_req --lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=4
+--payload=http_req --lua-desync=fake:blob=fake_default_http:tcp_ts=-600000:repeats=4:ip_ttl=5 --lua-desync=multisplit:pos=method+2
+--payload=http_req --lua-desync=fake:blob=fake_default_http:ip_ttl=4:repeats=6 --lua-desync=multidisorder:pos=method+2
+--payload=http_req --lua-desync=http_methodeol
+--payload=http_req --lua-desync=http_domcase
+EOF
+            ;;
+    esac
+}
+
+bc2_discover_ggc_hosts() {
+    local found="" h
+    if [ -s "$Z2_DBG_LOG" ]; then
+        for h in $(grep -oE 'r[r0-9]+---sn-[a-z0-9-]+\.googlevideo\.com' "$Z2_DBG_LOG" 2>/dev/null | sort -u | head -n 2); do
+            [ -n "$(resolve_ipv4 "$h")" ] && found="${found} ${h}"
+        done
+    fi
+    for h in rr1---sn-gvnuxaxjvh-hh3l.googlevideo.com rr1---sn-4g5ednsz.googlevideo.com; do
+        case " $found " in *" $h "*) continue ;; esac
+        if [ -n "$(resolve_ipv4 "$h")" ]; then
+            found="${found} ${h}"
+        fi
+    done
+    printf "%s" "$found" | sed 's/^[[:space:]]*//'
+}
+
+bc2_run_group() {
+    # $1 = group (youtube|discord|cdn|games), $2 = mode (fast|deep), $3 = space-separated domains, $4 = out_log
+    local grp="$1" mode="$2" doms="$3" out_log="$4"
+    local cands="/tmp/z2bc_cands_${grp}.txt"
+    bc2_write_candidates "$cands" "$grp"
+
+    [ -x /etc/init.d/zapret2 ] && /etc/init.d/zapret2 stop >/dev/null 2>&1 || true
+    sleep 1
+
+    if [ "$mode" = "deep" ]; then
+        rm -rf /opt/zapret2/blockcheck2.d/z2flow_deep
+        mkdir -p /opt/zapret2/blockcheck2.d/z2flow_deep
+        local f
+        for f in def.inc 20-multi.sh 23-seqovl.sh 25-fake.sh 35-hostfake.sh; do
+            [ -f "/opt/zapret2/blockcheck2.d/standard/$f" ] && \
+                ln -s "/opt/zapret2/blockcheck2.d/standard/$f" "/opt/zapret2/blockcheck2.d/z2flow_deep/$f"
+        done
+        TEST=z2flow_deep BATCH=1 DOMAINS="$doms" IPVS=4 \
+            ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=0 ENABLE_HTTP3=0 \
+            SCANLEVEL=veryquick REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=2 CURL_HTTPS_GET=1 \
+            MIN_TTL=2 MAX_TTL=5 MAX_AUTOTTL_DELTA=0 \
+            FOOLINGS46_TCP="tcp_ts=-600000 tcp_seq=-10000 tcp_ack=-66000:tcp_ts_up" \
+            sh /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
+        rm -rf /opt/zapret2/blockcheck2.d/z2flow_deep
+    else
+        TEST=custom LIST_HTTPS_TLS12="$cands" BATCH=1 DOMAINS="$doms" IPVS=4 \
+            ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=0 ENABLE_HTTP3=0 \
+            SCANLEVEL=force REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=2 CURL_HTTPS_GET=1 \
+            sh /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
+    fi
+}
+
+bc2_extract_winner() {
+    # $1 = raw blockcheck2 log, $2 = group (youtube|discord|cdn|games), $3 = fallback
+    local log="$1" grp="$2" fb="$3" picked=""
+    picked=$(awk -v grp="$grp" '
+        /^\* COVERAGE/ { in_cov = 1; next }
+        /^\* SUMMARY/ { in_sum = 1; next }
+        in_cov && /^$/ { in_cov = 0; next }
+        in_cov && /^[0-9]+\/[0-9]+ : .* : nfqws2 / {
+            line = $0
+            if (line ~ /not working/ || line ~ /working without bypass/ || line ~ /luaexec:code=/) next
+            split(line, p, /[\/ ]/)
+            ct = p[1] + 0; tot = p[2] + 0
+            sub(/^.* : nfqws2 /, "", line)
+            sub(/[[:space:]]*$/, "", line)
+            bonus = 0
+            if (grp == "youtube") {
+                if (line ~ /hostfakesplit:.*tcp_ts=-600000/) bonus = 50
+                else if (line ~ /hostfakesplit:/) bonus = 30
+                else if (line ~ /tcp_ts=-600000/) bonus = 15
+            } else if (grp == "games") {
+                if (line ~ /blob=stun2/ && line ~ /seqovl=/) bonus = 40
+                else if (line ~ /seqovl=/) bonus = 25
+                if (line ~ /tcp_ts=-600000/) bonus += 15
+            } else {
+                if (line ~ /seqovl=/) bonus = 20
+                if (line ~ /tcp_ts=-600000/) bonus += 15
+            }
+            score = ct * 1000 + bonus
+            if (score > best_s) { best_s = score; best_l = line; best_ct = ct; best_tot = tot }
+            next
+        }
+        in_sum && best_l == "" && / : nfqws2 / {
+            line = $0
+            if (line ~ /not working/ || line ~ /working without bypass/ || line ~ /luaexec:code=/) next
+            sub(/^.* : nfqws2 /, "", line)
+            sub(/[[:space:]]*$/, "", line)
+            if (line != "") { best_l = line; best_ct = 1; best_tot = 1 }
+        }
+        END {
+            if (best_l != "") printf "%d/%d|%s\n", best_ct, best_tot, best_l
+        }
+    ' "$log")
+    if [ -n "$picked" ]; then
+        printf "%s\n" "$picked"
+    else
+        printf "0/0|%s\n" "$fb"
+    fi
+}
+
+bc2_check_single_stun() {
+    # $1 = ip, $2 = port; returns 0 on RFC 5389 UDP STUN reply
+    command -v lua >/dev/null 2>&1 || return 0
+    lua - "$1" "$2" <<'EOF' 2>/dev/null
+local ok, nixio = pcall(require, "nixio")
+if not ok then os.exit(0) end
+local s = nixio.socket("inet", "dgram")
+if not s then os.exit(1) end
+s:setopt("socket", "rcvtimeo", 2)
+local req = string.char(0x00,0x01, 0x00,0x00, 0x21,0x12,0xA4,0x42, 1,2,3,4,5,6,7,8,9,10,11,12)
+s:sendto(req, arg[1], tonumber(arg[2]))
+local resp = s:recv(256)
+s:close()
+if resp and #resp >= 20 then os.exit(0) end
+os.exit(1)
+EOF
+}
+
+bc2_voice_block_by_id() {
+    local vid="$1"
+    case "$vid" in
+        ext_rtp_ttl5)
+            cat <<'EOF'
+--name="Discord Voice" ^
+--filter-udp=19294-19344,50000-50100 ^
+--filter-l7=discord,stun,unknown ^
+--out-range=a ^
+--payload=discord_ip_discovery,stun ^
+--lua-desync=fake:blob=quic_google2:repeats=6:ip_ttl=5 ^
+--lua-desync=fake:blob=quic_google3:repeats=1:ip_ttl=5 ^
+--lua-desync=udplen:increment=32:min=1200:max=1300 ^
+--out-range=-n4 ^
+--payload=unknown ^
+--lua-desync=fake:blob=quic_google2:repeats=6:ip_ttl=5 ^
+--lua-desync=fake:blob=quic_google3:repeats=1:ip_ttl=5 ^
+--lua-desync=udplen:increment=32:min=1200:max=1300 ^
+--new ^
+EOF
+            ;;
+        ext_rtp_ttl4)
+            cat <<'EOF'
+--name="Discord Voice" ^
+--filter-udp=19294-19344,50000-50100 ^
+--filter-l7=discord,stun,unknown ^
+--out-range=a ^
+--payload=discord_ip_discovery,stun ^
+--lua-desync=fake:blob=quic_google2:repeats=6:ip_ttl=4 ^
+--lua-desync=fake:blob=quic_google3:repeats=1:ip_ttl=4 ^
+--lua-desync=udplen:increment=32:min=1200:max=1300 ^
+--out-range=-n4 ^
+--payload=unknown ^
+--lua-desync=fake:blob=quic_google2:repeats=6:ip_ttl=4 ^
+--lua-desync=fake:blob=quic_google3:repeats=1:ip_ttl=4 ^
+--lua-desync=udplen:increment=32:min=1200:max=1300 ^
+--new ^
+EOF
+            ;;
+        active_dc)
+            cat <<'EOF'
+--name="Discord Voice" ^
+--filter-udp=19294-19344,50000-50100 ^
+--filter-l7=discord,stun ^
+--payload=discord_ip_discovery,stun ^
+--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6:ip_ttl=5 ^
+--new ^
+EOF
+            ;;
+        stun_d2)
+            cat <<'EOF'
+--name="Discord Voice" ^
+--filter-udp=19294-19344,50000-50100 ^
+--import=i ^
+--out-range=-d2 ^
+--payload=all ^
+--lua-desync=fake:blob=stun:ip_ttl=5:repeats=6:payload=all ^
+--new ^
+EOF
+            ;;
+        *)
+            cat <<'EOF'
+--name="Discord Voice" ^
+--filter-udp=19294-19344,50000-50100 ^
+--filter-l7=discord,stun ^
+--payload=discord_ip_discovery,stun ^
+--lua-desync=fake:blob=fake_default_quic:repeats=6:ip_ttl=5 ^
+--new ^
+EOF
+            ;;
+    esac
+}
+
+bc2_game_udp_block_by_id() {
+    local guid="$1"
+    case "$guid" in
+        stun_d2)
+            cat <<'EOF'
+--name="GameFilter UDP" ^
+--filter-udp=%GameFilterUDP% ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=i ^
+--out-range=-d2 ^
+--payload=all ^
+--lua-desync=fake:blob=stun:ip_ttl=5:repeats=6:payload=all
+EOF
+            ;;
+        quic_4pda_game)
+            cat <<'EOF'
+--name="GameFilter UDP" ^
+--filter-udp=%GameFilterUDP% ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=i ^
+--out-range=-n4 ^
+--payload=all ^
+--lua-desync=fake:blob=quic_4pda:ip_ttl=5:repeats=5:payload=all ^
+--lua-desync=fake:blob=ACTIVE_GAME:ip_ttl=5:repeats=5:payload=all
+EOF
+            ;;
+        active_game)
+            cat <<'EOF'
+--name="GameFilter UDP" ^
+--filter-udp=%GameFilterUDP% ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=i ^
+--out-range=-n4 ^
+--payload=all ^
+--lua-desync=fake:blob=ACTIVE_GAME:ip_ttl=5:repeats=6:payload=all
+EOF
+            ;;
+        *)
+            cat <<'EOF'
+--name="GameFilter UDP" ^
+--filter-udp=%GameFilterUDP% ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=i ^
+--out-range=-d2 ^
+--payload=all ^
+--lua-desync=fake:blob=fake_default_quic:ip_ttl=5:repeats=6:payload=all
+EOF
+            ;;
+    esac
+}
+
+bc2_emit_flags_as_bat() {
+    # Splits a blockcheck2 flag string into bat lines (skipping --lua-init= which goes in header)
+    printf "%s\n" "$1" | awk '{
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^--lua-init=/) continue
+            print $i " ^"
+        }
+    }'
+}
+
+bc2_write_bat() {
+    # $1 = yt_flags, $2 = dc_flags, $3 = cdn_flags, $4 = game_tcp_flags, $5 = voice_id, $6 = game_udp_id, $7 = summary_tag
+    local yt_s="$1" dc_s="$2" cdn_s="$3" gtcp_s="$4" vid="$5" guid="$6" meta="$7"
+    local sdir out_f
+    sdir=$(strat_dir)
+    out_f="${sdir}/${BC2_STRAT_NAME}"
+
+    local has_blobs=0
+    [ -f "${Z2_LUA}/flowseal-blobs.lua" ] && has_blobs=1
+
+    # Extract any --lua-init= flags from winning blockcheck2 strategies into global header
+    local extra_inits
+    extra_inits=$(printf "%s\n%s\n%s\n%s\n" "$yt_s" "$dc_s" "$cdn_s" "$gtcp_s" | tr ' ' '\n' | awk '/^--lua-init=/ && !seen[$0]++ { print $0 " ^" }')
+
+    {
+        printf "@echo off\n"
+        printf ":: Z2FLOW_HYBRID: %s\n" "$meta"
+        printf 'start "zapret: blockcheck2" /min "%%BIN%%winws2.exe" ^\n'
+        printf -- '--blob=zero4:0x00000000 ^\n'
+        [ "$has_blobs" = "1" ] && printf -- '--lua-init=@"%%LUA%%blobs.lua" ^\n'
+        printf -- '--lua-init=@"%%LUA%%zapret-lib.lua" ^\n'
+        printf -- '--lua-init=@"%%LUA%%zapret-antidpi.lua" ^\n'
+        printf -- '--lua-init="zero256=string.rep(string.char(0),256)" ^\n'
+        [ -n "$extra_inits" ] && printf "%s\n" "$extra_inits"
+        cat <<EOF
+--template=i ^
+--ipset-exclude="%LISTS%ipset-exclude.txt" --ipset-exclude="${USER_IP_EXCL_FILE}" ^
+--new ^
+--template=h ^
+--hostlist-exclude="${USER_HOSTS_EXCL_FILE}" ^
+--import=i ^
+--new ^
+--name="Googlevideo" ^
+--filter-tcp=443 ^
+--hostlist-domains=googlevideo.com ^
+--hostlist-exclude="${USER_HOSTS_EXCL_FILE}" ^
+--ipset-exclude="${USER_IP_EXCL_FILE}" ^
+EOF
+        bc2_emit_flags_as_bat "$yt_s"
+        cat <<EOF
+--new ^
+--name="Youtube" ^
+--filter-tcp=443 ^
+--hostlist="%LISTS%list-google.txt" ^
+--hostlist-exclude="${USER_HOSTS_EXCL_FILE}" ^
+--ipset-exclude="${USER_IP_EXCL_FILE}" ^
+EOF
+        bc2_emit_flags_as_bat "$yt_s"
+        cat <<EOF
+--new ^
+--name="Domain Quic" ^
+--filter-l7=quic ^
+--hostlist="%LISTS%list-general.txt" --hostlist="${USER_HOSTS_FILE}" ^
+--import=h ^
+--import=i ^
+--payload=quic_initial ^
+EOF
+        if [ "$has_blobs" = "1" ]; then
+            printf -- '--lua-desync=fake:blob=quic_google2:repeats=4:ip_id=zero:ip_ttl=5 ^\n'
+            printf -- '--lua-desync=fake:blob=quic_google3:repeats=1:ip_id=zero:ip_ttl=5 ^\n'
+        else
+            printf -- '--lua-desync=fake:blob=fake_default_quic:repeats=6:ip_ttl=5 ^\n'
+        fi
+        printf -- '--new ^\n'
+        bc2_voice_block_by_id "$vid"
+        cat <<EOF
+--name="Discord Media" ^
+--filter-tcp=2053,2083,2087,2096,8443 ^
+--hostlist-domains=discord.media ^
+--hostlist-exclude="${USER_HOSTS_EXCL_FILE}" ^
+--ipset-exclude="${USER_IP_EXCL_FILE}" ^
+EOF
+        bc2_emit_flags_as_bat "$dc_s"
+        cat <<EOF
+--new ^
+--name="Discord TLS" ^
+--filter-tcp=80,443 ^
+--hostlist-domains=discord.com,discordapp.com,discordapp.net,discord.gg,discord.media,discord.new,discord.gift,discordstatus.com,gateway.discord.gg,updates.discord.com,status.discord.com,discord-attachments-uploads-prd.storage.googleapis.com ^
+--import=h ^
+EOF
+        bc2_emit_flags_as_bat "$dc_s"
+        printf -- '--payload=http_req ^\n--lua-desync=multisplit:pos=method+2 ^\n--new ^\n'
+        cat <<EOF
+--name="Domain TLS" ^
+--filter-tcp=80,443 ^
+--hostlist="%LISTS%list-general.txt" --hostlist="${USER_HOSTS_FILE}" ^
+--import=h ^
+--import=i ^
+EOF
+        bc2_emit_flags_as_bat "$cdn_s"
+        printf -- '--payload=http_req ^\n--lua-desync=multisplit:pos=method+2 ^\n--new ^\n'
+        cat <<EOF
+--name="IP Quic" ^
+--filter-udp=443 ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=h ^
+--import=i ^
+--payload=quic_initial ^
+EOF
+        if [ "$has_blobs" = "1" ]; then
+            printf -- '--lua-desync=fake:blob=quic_google:repeats=8:ip_ttl=5 ^\n'
+        else
+            printf -- '--lua-desync=fake:blob=fake_default_quic:repeats=6:ip_ttl=5 ^\n'
+        fi
+        printf -- '--new ^\n'
+        cat <<EOF
+--name="IP TLS" ^
+--filter-tcp=80,443,8443 ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=h ^
+--hostlist-exclude-domains=fonts.googleapis.com ^
+--import=i ^
+EOF
+        bc2_emit_flags_as_bat "$cdn_s"
+        printf -- '--payload=http_req ^\n--lua-desync=multisplit:pos=method+2 ^\n--new ^\n'
+        cat <<EOF
+--name="GameFilter TCP" ^
+--filter-tcp=%GameFilterTCP% ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=i ^
+--out-range=-n4 ^
+EOF
+        bc2_emit_flags_as_bat "$gtcp_s"
+        cat <<EOF
+--payload=http_req ^
+--lua-desync=multisplit:pos=method+2 ^
+--payload=unknown ^
+--lua-desync=fake:blob=zero256:tcp_ts=-600000:ip_ttl=5:repeats=6:payload=all ^
+EOF
+        if [ "$has_blobs" = "1" ]; then
+            printf -- '--lua-desync=multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum:payload=all ^\n'
+        else
+            printf -- '--lua-desync=multisplit:pos=1:payload=all ^\n'
+        fi
+        printf -- '--new ^\n'
+        bc2_game_udp_block_by_id "$guid"
+    } > "$out_f"
+
+    build_sorted_strategy_list || true
+    [ -s "$out_f" ]
+}
+
+bc2_verify_all_domains() {
+    # $1 = space-separated discovered ggc hosts
+    local ggc_hosts="${1:-}"
+    local yt_ok=0 yt_tot=0 dc_ok=0 dc_tot=0 cdn_ok=0 cdn_tot=0 game_ok=0 game_tot=0
+    local entry label rest url min_b h
+
+    printf "\n${C_BOLD}${C_CYAN}=== ПОЛНАЯ ПРОВЕРКА КАЖДОГО ДОМЕНА И ИГР НА СОБРАННОЙ СТРАТЕГИИ ===${C_RESET}\n"
+    printf "%-48s | %-6s | %s\n" "Группа / Домен / Узел" "Статус" "Отклик"
+    printf -- "-------------------------------------------------+--------+----------\n"
+
+    # 1. YouTube & Google
+    for entry in \
+        "YouTube Web (www.youtube.com)|https://www.youtube.com|10000" \
+        "YouTube API (youtubei.googleapis.com)|https://youtubei.googleapis.com/generate_204|0" \
+        "YouTube Images (i.ytimg.com)|https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg|1000" \
+        "YouTube Avatars (yt3.ggpht.com)|https://yt3.ggpht.com|0" \
+        "Googlevideo Redirector|https://redirector.googlevideo.com/report_mapping|0" \
+        "Google Search (www.google.com)|https://www.google.com/generate_204|0" \
+        "Google Auth (accounts.google.com)|https://accounts.google.com|0"
+    do
+        label="${entry%%|*}"; rest="${entry#*|}"; url="${rest%%|*}"; min_b="${rest#*|}"
+        yt_tot=$((yt_tot + 1))
+        if test_one_url "$url" "$min_b" || test_one_url "$url" "$min_b"; then
+            yt_ok=$((yt_ok + 1))
+            printf "%-48s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "$label" "$LAST_TEST_MS"
+        else
+            printf "%-48s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "$label"
+        fi
+    done
+    for h in $ggc_hosts; do
+        yt_tot=$((yt_tot + 1))
+        if test_one_url "https://${h}/generate_204" 0 || test_one_url "https://${h}/generate_204" 0; then
+            yt_ok=$((yt_ok + 1))
+            printf "%-48s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "$h" "$LAST_TEST_MS"
+        else
+            printf "%-48s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "$h"
+        fi
+    done
+
+    # 2. Discord TCP + Voice UDP STUN
+    for entry in \
+        "Discord Web (discord.com)|https://discord.com|10000" \
+        "Discord CDN (cdn.discordapp.com)|https://cdn.discordapp.com|0" \
+        "Discord Files (storage.googleapis.com)|https://discord-attachments-uploads-prd.storage.googleapis.com|0" \
+        "Discord Gateway (gateway.discord.gg)|https://gateway.discord.gg|0" \
+        "Discord Updates (updates.discord.com)|https://updates.discord.com|0" \
+        "Discord Status (status.discord.com)|https://status.discord.com|0"
+    do
+        label="${entry%%|*}"; rest="${entry#*|}"; url="${rest%%|*}"; min_b="${rest#*|}"
+        dc_tot=$((dc_tot + 1))
+        if test_one_url "$url" "$min_b" || test_one_url "$url" "$min_b"; then
+            dc_ok=$((dc_ok + 1))
+            printf "%-48s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "$label" "$LAST_TEST_MS"
+        else
+            printf "%-48s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "$label"
+        fi
+    done
+    for entry in "Discord Voice STUN (Cloudflare :3478)|162.159.207.0|3478" "Discord Voice STUN (Google :19302)|74.125.250.129|19302"; do
+        label="${entry%%|*}"; rest="${entry#*|}"; local sip="${rest%%|*}" sp="${rest#*|}"
+        dc_tot=$((dc_tot + 1))
+        if bc2_check_single_stun "$sip" "$sp"; then
+            dc_ok=$((dc_ok + 1))
+            printf "%-48s | ${C_GREEN}  OK  ${C_RESET} | UDP OK\n" "$label"
+        else
+            printf "%-48s | ${C_RED} FAIL ${C_RESET} | UDP блок\n" "$label"
+        fi
+    done
+
+    # 3. CDN / Sites / EU / RU
+    for entry in \
+        "Cloudflare CDN (87 KB, анти-16КБ)|https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js|80000" \
+        "Hetzner Web (portwatch-vi.xyz, >=25KB)|https://portwatch-vi.xyz/|25000" \
+        "EU Germany #1 (fsn1-speed.hetzner.com)|https://fsn1-speed.hetzner.com/|100" \
+        "EU Netherlands (mirror.nl.leaseweb.net)|https://mirror.nl.leaseweb.net/|100" \
+        "RU Sanity (ya.ru)|https://ya.ru|0"
+    do
+        label="${entry%%|*}"; rest="${entry#*|}"; url="${rest%%|*}"; min_b="${rest#*|}"
+        cdn_tot=$((cdn_tot + 1))
+        if test_one_url "$url" "$min_b" || test_one_url "$url" "$min_b"; then
+            cdn_ok=$((cdn_ok + 1))
+            printf "%-48s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "$label" "$LAST_TEST_MS"
+        else
+            printf "%-48s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "$label"
+        fi
+    done
+
+    # 4. Games (EU nodes, High-Port TLS :8443, ICMP EU)
+    for entry in \
+        "Game EU Germany #2 (nbg1-speed.hetzner.com)|https://nbg1-speed.hetzner.com/|100" \
+        "Game EU North (Helsinki / Ping)|https://europe-north1-5tkroniexa-lz.a.run.app/api/ping|0" \
+        "Game EU Central (Frankfurt / Ping)|https://europe-west3-5tkroniexa-ey.a.run.app/api/ping|0" \
+        "Game High-Port TLS (:8443 Cloudflare)|https://www.cloudflare.com:8443/|0"
+    do
+        label="${entry%%|*}"; rest="${entry#*|}"; url="${rest%%|*}"; min_b="${rest#*|}"
+        game_tot=$((game_tot + 1))
+        if test_one_url "$url" "$min_b" || test_one_url "$url" "$min_b"; then
+            game_ok=$((game_ok + 1))
+            printf "%-48s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "$label" "$LAST_TEST_MS"
+        else
+            printf "%-48s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "$label"
+        fi
+    done
+    local rtt rtt_int
+    game_tot=$((game_tot + 1))
+    rtt=$(ping -c 1 -W 2 88.198.52.17 2>/dev/null | sed -n 's/.*time=\([0-9.]*\).*/\1/p' | head -n 1)
+    if [ -n "$rtt" ]; then
+        game_ok=$((game_ok + 1))
+        rtt_int=$(printf "%s" "$rtt" | awk '{printf "%d", $1 + 0}')
+        printf "%-48s | ${C_GREEN}  OK  ${C_RESET} | %4d мс\n" "Game ICMP EU (88.198.52.17)" "$rtt_int"
+    else
+        printf "%-48s | ${C_RED} FAIL ${C_RESET} | нет ICMP\n" "Game ICMP EU (88.198.52.17)"
+    fi
+
+    BC2_YT_SCORE="${yt_ok}/${yt_tot}"
+    BC2_DC_SCORE="${dc_ok}/${dc_tot}"
+    BC2_CDN_SCORE="${cdn_ok}/${cdn_tot}"
+    BC2_GAME_SCORE="${game_ok}/${game_tot}"
+    BC2_TOTAL_OK=$((yt_ok + dc_ok + cdn_ok + game_ok))
+    BC2_TOTAL_ALL=$((yt_tot + dc_tot + cdn_tot + game_tot))
+
+    echo ""
+    printf "${C_BOLD}Итого по группам:${C_RESET}  YouTube=${C_GREEN}%s${C_RESET}  |  Discord+Голос=${C_GREEN}%s${C_RESET}  |  CDN/Сайты=${C_GREEN}%s${C_RESET}  |  Игры=${C_GREEN}%s${C_RESET}  |  ${C_BOLD}ВСЕГО: %d / %d${C_RESET}\n" \
+        "$BC2_YT_SCORE" "$BC2_DC_SCORE" "$BC2_CDN_SCORE" "$BC2_GAME_SCORE" "$BC2_TOTAL_OK" "$BC2_TOTAL_ALL"
+}
+
+run_blockcheck2_builder() {
+    # $1 = mode (fast | deep), $2 = interactive (1 | 0), $3 = cli_action (keep | apply)
+    local mode="${1:-fast}" interactive="${2:-1}" cli_action="${3:-keep}"
+    require_zapret2_installed || return 1
+    ensure_assets_present || return 1
+    bc2_prepare_wrapper || return 1
+
+    local saved_uci="${CACHE_DIR}/pre_bc2_zapret2.uci"
+    local saved_strat="$ACTIVE_STRATEGY"
+    local saved_gf="$GAME_FILTER_MODE"
+    local saved_ip="$IPSET_MODE"
+    local was_running=0
+    is_zapret2_running && was_running=1
+    [ -f "$Z2_UCI" ] && cp -f "$Z2_UCI" "$saved_uci"
+
+    # Guarantee restoration on Ctrl+C / TERM
+    trap 'echo ""; printf "${C_YELLOW}[!] Прервано — восстанавливаю предыдущую стратегию...${C_RESET}\n"; bc2_cleanup; GAME_FILTER_MODE="$saved_gf"; IPSET_MODE="$saved_ip"; ACTIVE_STRATEGY="$saved_strat"; save_settings; restore_zapret2_uci "$saved_uci" "$was_running"; trap - INT TERM; return 1' INT TERM
+
+    printf "${C_BOLD}${C_CYAN}=== [ЭКСПЕРИМЕНТАЛЬНО] СОЗДАНИЕ СТРАТЕГИИ ЧЕРЕЗ BLOCKCHECK2 (%s) ===${C_RESET}\n" "$mode"
+    printf "${C_GRAY}Текущая стратегия (%s) сохранена во временный бэкап и восстановится при отмене.${C_RESET}\n\n" "${saved_strat:-нет}"
+
+    local has_blobs=0
+    [ -f "${Z2_LUA}/flowseal-blobs.lua" ] && has_blobs=1
+
+    local ggc_hosts
+    ggc_hosts=$(bc2_discover_ggc_hosts)
+    local yt_doms="www.youtube.com/generate_204 youtubei.googleapis.com/generate_204"
+    local first_ggc=""
+    for first_ggc in $ggc_hosts; do
+        yt_doms="${yt_doms} ${first_ggc}/generate_204"
+        break
+    done
+    local dc_doms="discord.com cdn.discordapp.com discord-attachments-uploads-prd.storage.googleapis.com"
+    local cdn_doms="cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js portwatch-vi.xyz fsn1-speed.hetzner.com"
+    local game_doms="nbg1-speed.hetzner.com europe-north1-5tkroniexa-lz.a.run.app/api/ping europe-west3-5tkroniexa-ey.a.run.app/api/ping"
+
+    local fb_yt="--payload=tls_client_hello --lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=4"
+    local fb_dc="--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1,midsld"
+    local fb_cdn="--payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1,midsld"
+    local fb_game="$fb_cdn"
+    if [ "$has_blobs" = "1" ]; then
+        fb_game="--payload=tls_client_hello --lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6:ip_ttl=5 --lua-desync=multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum"
+    fi
+
+    # Stage 1: YouTube via blockcheck2
+    printf "${C_CYAN}[1/5] Прогон blockcheck2 для YouTube (%s)...${C_RESET}\n" "$yt_doms"
+    bc2_run_group "youtube" "$mode" "$yt_doms" "/tmp/z2bc_out_youtube.log"
+    local yt_res yt_cov yt_win
+    yt_res=$(bc2_extract_winner "/tmp/z2bc_out_youtube.log" "youtube" "$fb_yt")
+    yt_cov="${yt_res%%|*}"; yt_win="${yt_res#*|}"
+    printf "  ${C_GREEN}YT [%s]:${C_RESET} %s\n" "$yt_cov" "$yt_win"
+
+    # Stage 2: Discord TCP via blockcheck2
+    printf "\n${C_CYAN}[2/5] Прогон blockcheck2 для Discord (%s)...${C_RESET}\n" "$dc_doms"
+    bc2_run_group "discord" "$mode" "$dc_doms" "/tmp/z2bc_out_discord.log"
+    local dc_res dc_cov dc_win
+    dc_res=$(bc2_extract_winner "/tmp/z2bc_out_discord.log" "discord" "$fb_dc")
+    dc_cov="${dc_res%%|*}"; dc_win="${dc_res#*|}"
+    printf "  ${C_GREEN}DC [%s]:${C_RESET} %s\n" "$dc_cov" "$dc_win"
+
+    # Stage 3: CDN & Sites via blockcheck2
+    printf "\n${C_CYAN}[3/5] Прогон blockcheck2 для CDN и сайтов (%s)...${C_RESET}\n" "$cdn_doms"
+    bc2_run_group "cdn" "$mode" "$cdn_doms" "/tmp/z2bc_out_cdn.log"
+    local cdn_res cdn_cov cdn_win
+    cdn_res=$(bc2_extract_winner "/tmp/z2bc_out_cdn.log" "cdn" "$fb_cdn")
+    cdn_cov="${cdn_res%%|*}"; cdn_win="${cdn_res#*|}"
+    printf "  ${C_GREEN}CDN [%s]:${C_RESET} %s\n" "$cdn_cov" "$cdn_win"
+
+    # Stage 4: Games (GameFilter TCP) via blockcheck2
+    printf "\n${C_CYAN}[4/5] Прогон blockcheck2 для Игр / EU-узлов (GameFilter TCP)...${C_RESET}\n"
+    bc2_run_group "games" "$mode" "$game_doms" "/tmp/z2bc_out_games.log"
+    local game_res game_cov game_win
+    game_res=$(bc2_extract_winner "/tmp/z2bc_out_games.log" "games" "$fb_game")
+    game_cov="${game_res%%|*}"; game_win="${game_res#*|}"
+    printf "  ${C_GREEN}GAME TCP [%s]:${C_RESET} %s\n" "$game_cov" "$game_win"
+
+    # Stage 5: Discord Voice UDP + GameFilter UDP selection + final build + full per-domain check
+    printf "\n${C_CYAN}[5/5] Подбор UDP-профилей (Discord Голос + GameFilter UDP) и сборка '%s'...${C_RESET}\n" "$BC2_STRAT_NAME"
+    GAME_FILTER_MODE="all"
+    IPSET_MODE="any"
+
+    local voice_list="builtin_quic" game_udp_list="builtin_quic"
+    if [ "$has_blobs" = "1" ]; then
+        voice_list="ext_rtp_ttl5 ext_rtp_ttl4 active_dc stun_d2 builtin_quic"
+        game_udp_list="stun_d2 quic_4pda_game active_game builtin_quic"
+    fi
+
+    local default_guid="builtin_quic"
+    [ "$has_blobs" = "1" ] && default_guid="stun_d2"
+
+    local best_vid="" vid v_ok=0
+    for vid in $voice_list; do
+        bc2_write_bat "$yt_win" "$dc_win" "$cdn_win" "$game_win" "$vid" "$default_guid" \
+            "YT=${yt_cov} | DC=${dc_cov} | VOICE=${vid} | CDN=${cdn_cov} | GAME=${game_cov}+${default_guid}" || continue
+        convert_and_apply_bat "$BC2_STRAT_NAME" 1 >/dev/null 2>&1 || continue
+        if bc2_check_single_stun "162.159.207.0" 3478 && bc2_check_single_stun "74.125.250.129" 19302; then
+            best_vid="$vid"; v_ok=2
+            printf "  ${C_GREEN}VOICE UDP OK (2/2 STUN):${C_RESET} %s\n" "$vid"
+            break
+        elif bc2_check_single_stun "74.125.250.129" 19302 || bc2_check_single_stun "162.159.207.0" 3478; then
+            if [ "$v_ok" -lt 1 ]; then best_vid="$vid"; v_ok=1; fi
+        fi
+    done
+    if [ -z "$best_vid" ]; then
+        best_vid="builtin_quic"
+        [ "$has_blobs" = "1" ] && best_vid="ext_rtp_ttl5"
+    fi
+
+    local best_guid="" guid g_ok=0
+    for guid in $game_udp_list; do
+        bc2_write_bat "$yt_win" "$dc_win" "$cdn_win" "$game_win" "$best_vid" "$guid" \
+            "YT=${yt_cov} | DC=${dc_cov} | VOICE=${best_vid} | CDN=${cdn_cov} | GAME=${game_cov}+${guid}" || continue
+        convert_and_apply_bat "$BC2_STRAT_NAME" 1 >/dev/null 2>&1 || continue
+        if bc2_check_single_stun "162.159.207.0" 3478 && test_one_url "https://www.cloudflare.com:8443/" 0; then
+            best_guid="$guid"; g_ok=2
+            printf "  ${C_GREEN}GAME UDP+TCP OK (:3478 + :8443):${C_RESET} %s\n" "$guid"
+            break
+        elif bc2_check_single_stun "162.159.207.0" 3478; then
+            if [ "$g_ok" -lt 1 ]; then best_guid="$guid"; g_ok=1; fi
+        fi
+    done
+    [ -z "$best_guid" ] && best_guid="$default_guid"
+
+    bc2_write_bat "$yt_win" "$dc_win" "$cdn_win" "$game_win" "$best_vid" "$best_guid" \
+        "YT=${yt_cov} | DC=${dc_cov} | VOICE=${best_vid} | CDN=${cdn_cov} | GAME=${game_cov}+${best_guid}"
+    convert_and_apply_bat "$BC2_STRAT_NAME" 1 >/dev/null 2>&1 || true
+
+    # Full per-domain & games verification table
+    bc2_verify_all_domains "$ggc_hosts"
+
+    bc2_cleanup
+    trap - INT TERM
+
+    if [ "$interactive" = "1" ]; then
+        echo ""
+        printf "Активировать созданную стратегию '%s' (%d/%d)? [y/N]: " "$BC2_STRAT_NAME" "$BC2_TOTAL_OK" "$BC2_TOTAL_ALL"
+        local yn=""
+        ask_input yn
+        if is_yes "$yn"; then
+            rm -f "$saved_uci"
+            ACTIVE_STRATEGY="$BC2_STRAT_NAME"
+            save_settings
+            printf "${C_GREEN}[OK] '%s' оставлена активной (GameFilter=all, IPSet=any)! Старые стратегии доступны в п.2.${C_RESET}\n" "$BC2_STRAT_NAME"
+            return 0
+        fi
+        GAME_FILTER_MODE="$saved_gf"
+        IPSET_MODE="$saved_ip"
+        ACTIVE_STRATEGY="$saved_strat"
+        save_settings
+        restore_zapret2_uci "$saved_uci" "$was_running"
+        printf "${C_YELLOW}[*] '%s' сохранена в списке (п.2), активной оставлена '%s'.${C_RESET}\n" "$BC2_STRAT_NAME" "${saved_strat:-предыдущая}"
+        return 0
+    fi
+
+    if [ "$cli_action" = "apply" ]; then
+        rm -f "$saved_uci"
+        ACTIVE_STRATEGY="$BC2_STRAT_NAME"
+        save_settings
+        printf "${C_GREEN}[OK] '%s' сохранена и активирована (GameFilter=all, IPSet=any)!${C_RESET}\n" "$BC2_STRAT_NAME"
+    else
+        GAME_FILTER_MODE="$saved_gf"
+        IPSET_MODE="$saved_ip"
+        ACTIVE_STRATEGY="$saved_strat"
+        save_settings
+        restore_zapret2_uci "$saved_uci" "$was_running"
+        printf "${C_YELLOW}[*] '%s' сохранена в списке (п.2), восстановлена активная '%s'.${C_RESET}\n" "$BC2_STRAT_NAME" "${saved_strat:-предыдущая}"
+    fi
+}
+
+bc2_parse_target_summary() {
+    # $1 = blockcheck2 log, $2 = out wins file
+    # Sets BC2_T_DIRECT (0/1), BC2_T_ABORT (string), writes deduplicated working nfqws2 strategies to $2
+    local log="$1" wins_f="$2"
+    BC2_T_DIRECT=0
+    BC2_T_ABORT=""
+    : > "$wins_f"
+    [ -s "$log" ] || return 0
+
+    if awk '/^\* SUMMARY/{s=1;next} s && /working without bypass/{found=1;exit} END{exit !found}' "$log"; then
+        BC2_T_DIRECT=1
+    fi
+    BC2_T_ABORT=$(awk '/^\* SUMMARY/{s=1;next} s && /test aborted/{sub(/^.* : /,""); print; exit}' "$log")
+    awk '
+        /^\* SUMMARY/ { s = 1; next }
+        s && / : nfqws2 / {
+            line = $0
+            if (line ~ /not working/ || line ~ /working without bypass/ || line ~ /luaexec:code=/) next
+            sub(/^.* : nfqws2 /, "", line)
+            sub(/[[:space:]]*$/, "", line)
+            if (line != "" && !seen[line]++) print line
+        }
+    ' "$log" > "$wins_f"
+}
+
+run_blockcheck2_target() {
+    # $1 = raw domain / URL / IP[:port], $2 = mode (fast | deep), $3 = interactive (1 | 0)
+    local raw_target="${1:-}" mode="${2:-fast}" interactive="${3:-1}"
+    if [ -z "$raw_target" ]; then
+        printf "${C_RED}[!] Укажите домен или IP для пробива (например: site.com или 1.2.3.4:443).${C_RESET}\n"
+        return 1
+    fi
+    require_zapret2_installed || return 1
+    ensure_assets_present >/dev/null 2>&1 || true
+
+    parse_target_host_port "$raw_target"
+    if [ -z "$PROBE_HOST" ]; then
+        printf "${C_RED}[!] Некорректный адрес: %s${C_RESET}\n" "$raw_target"
+        return 1
+    fi
+
+    local no_scheme after_host target_uri=""
+    no_scheme=$(printf "%s" "$raw_target" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's|^https\?://||')
+    case "$no_scheme" in
+        */*)
+            after_host="/${no_scheme#*/}"
+            [ "$after_host" != "/" ] && target_uri="$after_host"
+            ;;
+    esac
+
+    printf "${C_BOLD}${C_CYAN}=== [BLOCKCHECK2] ПРОБИВ АДРЕСА: %s:%s (%s) ===${C_RESET}\n" "$PROBE_HOST" "$PROBE_PORT" "$mode"
+    if [ "$PROBE_IS_IP" = "1" ]; then
+        printf "  Тип:       IP-адрес (%s)\n" "$PROBE_IP"
+    else
+        printf "  Тип:       Домен -> IP: %s\n" "${PROBE_IP:-не разрешился DNS}"
+        if printf "%s" "${PROBE_IP:-}" | grep -qE '^198\.1[89]\.'; then
+            printf "  ${C_YELLOW}[!] ВНИМАНИЕ: домен резолвится в FakeIP (%s) — перехватывается VPN/TProxy, а не zapret2!${C_RESET}\n" "$PROBE_IP"
+        fi
+    fi
+
+    if [ -z "$PROBE_IP" ]; then
+        printf "${C_RED}[!] DNS не смог разрешить '%s'. Проверьте написание или DNS на роутере.${C_RESET}\n" "$PROBE_HOST"
+        return 1
+    fi
+
+    local rtt
+    rtt=$(ping -c 1 -W 2 "$PROBE_IP" 2>/dev/null | sed -n 's/.*time=\([0-9.]*\).*/\1/p' | head -n 1)
+    if [ -n "$rtt" ]; then
+        printf "  ICMP ping: ${C_GREEN}OK (%s мс)${C_RESET}\n" "$rtt"
+    else
+        printf "  ICMP ping: ${C_GRAY}нет ответа (возможно, закрыт на сервере)${C_RESET}\n"
+    fi
+
+    # Non-HTTP/HTTPS ports cannot be probed with curl inside blockcheck2 — fall back to TCP/GameFilter probe
+    case "$PROBE_PORT" in
+        80|443|8080|8443|2053|2083|2087|2096) ;;
+        *)
+            printf "\n${C_YELLOW}[i] blockcheck2 тестирует HTTP/HTTPS; для порта :%s запускаю проверку Напрямую / Обычная / Игровая...${C_RESET}\n\n" "$PROBE_PORT"
+            run_probe_target "$raw_target" "$interactive"
+            return $?
+            ;;
+    esac
+
+    bc2_prepare_wrapper || return 1
+
+    local saved_uci="${CACHE_DIR}/pre_bc2_target.uci"
+    local saved_strat="$ACTIVE_STRATEGY"
+    local was_running=0
+    is_zapret2_running && was_running=1
+    [ -f "$Z2_UCI" ] && cp -f "$Z2_UCI" "$saved_uci"
+
+    trap 'echo ""; printf "${C_YELLOW}[!] Прервано — восстанавливаю zapret2...${C_RESET}\n"; bc2_cleanup; ACTIVE_STRATEGY="$saved_strat"; save_settings; restore_zapret2_uci "$saved_uci" "$was_running"; trap - INT TERM; return 1' INT TERM
+
+    [ -x /etc/init.d/zapret2 ] && /etc/init.d/zapret2 stop >/dev/null 2>&1 || true
+    sleep 1
+
+    # Quick raw TCP SYN test (with zapret2 stopped) to distinguish IP-level block from DPI block
+    local tcp_syn_ok=0 tcp_out conn_ms
+    tcp_out=$(curl -4 -sS --connect-timeout 2 --max-time 2 -o /dev/null -w '%{time_connect}' "http://${PROBE_IP}:${PROBE_PORT}" 2>/dev/null || true)
+    conn_ms=$(printf "%s" "$tcp_out" | awk '{printf "%d", ($1 + 0) * 1000}')
+    if [ "${conn_ms:-0}" -gt 0 ] 2>/dev/null; then
+        tcp_syn_ok=1
+        printf "  TCP SYN:   ${C_GREEN}OK (%s мс)${C_RESET}\n\n" "$conn_ms"
+    else
+        printf "  TCP SYN:   ${C_YELLOW}FAIL (возможна блокировка по IP или порт закрыт)${C_RESET}\n\n"
+    fi
+
+    local is_http=0 proto_label="HTTPS TLS 1.2 :${PROBE_PORT}" cand_grp="target"
+    if [ "$PROBE_PORT" = "80" ] || [ "$PROBE_PORT" = "8080" ]; then
+        is_http=1
+        proto_label="HTTP :${PROBE_PORT}"
+        cand_grp="http"
+    fi
+
+    local bc2_dom="${PROBE_HOST}${target_uri}"
+    local curl_opt_val=""
+    [ "$PROBE_IS_IP" = "1" ] && curl_opt_val="-k"
+
+    local cands="/tmp/z2bc_cands_target.txt"
+    local out_log="/tmp/z2bc_out_target.log"
+    local wins_file="${CACHE_DIR}/bc2_target_wins.txt"
+    bc2_write_candidates "$cands" "$cand_grp"
+
+    printf "${C_CYAN}[*] Запускаю blockcheck2 для '%s' (%s, режим: %s)...${C_RESET}\n" "$bc2_dom" "$proto_label" "$mode"
+    if [ "$mode" = "deep" ]; then
+        rm -rf /opt/zapret2/blockcheck2.d/z2flow_deep
+        mkdir -p /opt/zapret2/blockcheck2.d/z2flow_deep
+        local f
+        for f in def.inc 20-multi.sh 23-seqovl.sh 25-fake.sh 35-hostfake.sh; do
+            [ -f "/opt/zapret2/blockcheck2.d/standard/$f" ] && \
+                ln -s "/opt/zapret2/blockcheck2.d/standard/$f" "/opt/zapret2/blockcheck2.d/z2flow_deep/$f"
+        done
+        if [ "$is_http" = "1" ]; then
+            TEST=z2flow_deep BATCH=1 DOMAINS="$bc2_dom" IPVS=4 HTTP_PORT="$PROBE_PORT" \
+                ENABLE_HTTP=1 ENABLE_HTTPS_TLS12=0 ENABLE_HTTPS_TLS13=0 ENABLE_HTTP3=0 \
+                SCANLEVEL=veryquick REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=3 \
+                MIN_TTL=2 MAX_TTL=5 MAX_AUTOTTL_DELTA=0 \
+                FOOLINGS46_TCP="tcp_ts=-600000 tcp_seq=-10000 tcp_ack=-66000:tcp_ts_up" \
+                sh /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
+        else
+            TEST=z2flow_deep BATCH=1 DOMAINS="$bc2_dom" IPVS=4 HTTPS_PORT="$PROBE_PORT" CURL_OPT="$curl_opt_val" \
+                ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=0 ENABLE_HTTP3=0 \
+                SCANLEVEL=veryquick REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=3 CURL_HTTPS_GET=1 \
+                MIN_TTL=2 MAX_TTL=5 MAX_AUTOTTL_DELTA=0 \
+                FOOLINGS46_TCP="tcp_ts=-600000 tcp_seq=-10000 tcp_ack=-66000:tcp_ts_up" \
+                sh /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
+        fi
+    else
+        if [ "$is_http" = "1" ]; then
+            TEST=custom LIST_HTTP="$cands" BATCH=1 DOMAINS="$bc2_dom" IPVS=4 HTTP_PORT="$PROBE_PORT" \
+                ENABLE_HTTP=1 ENABLE_HTTPS_TLS12=0 ENABLE_HTTPS_TLS13=0 ENABLE_HTTP3=0 \
+                SCANLEVEL=standard REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=3 \
+                sh /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
+        else
+            TEST=custom LIST_HTTPS_TLS12="$cands" BATCH=1 DOMAINS="$bc2_dom" IPVS=4 HTTPS_PORT="$PROBE_PORT" CURL_OPT="$curl_opt_val" \
+                ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=0 ENABLE_HTTP3=0 \
+                SCANLEVEL=standard REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=3 CURL_HTTPS_GET=1 \
+                sh /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
+        fi
+    fi
+
+    bc2_parse_target_summary "$out_log" "$wins_file"
+
+    # Auto-retry with TLS 1.3 if TLS 1.2 found nothing and direct failed
+    if [ "$is_http" = "0" ] && [ "$BC2_T_DIRECT" = "0" ] && [ ! -s "$wins_file" ]; then
+        printf "${C_YELLOW}[*] На TLS 1.2 рабочих стратегий не найдено — проверяю TLS 1.3...${C_RESET}\n"
+        proto_label="HTTPS TLS 1.3 :${PROBE_PORT}"
+        local out_log13="/tmp/z2bc_out_target13.log"
+        if [ "$mode" = "deep" ]; then
+            TEST=z2flow_deep BATCH=1 DOMAINS="$bc2_dom" IPVS=4 HTTPS_PORT="$PROBE_PORT" CURL_OPT="$curl_opt_val" \
+                ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=0 ENABLE_HTTPS_TLS13=1 ENABLE_HTTP3=0 \
+                SCANLEVEL=veryquick REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=3 CURL_HTTPS_GET=1 \
+                MIN_TTL=2 MAX_TTL=5 MAX_AUTOTTL_DELTA=0 \
+                FOOLINGS46_TCP="tcp_ts=-600000 tcp_seq=-10000 tcp_ack=-66000:tcp_ts_up" \
+                sh /tmp/z2bc_run.sh > "$out_log13" 2>&1 || true
+        else
+            TEST=custom LIST_HTTPS_TLS13="$cands" BATCH=1 DOMAINS="$bc2_dom" IPVS=4 HTTPS_PORT="$PROBE_PORT" CURL_OPT="$curl_opt_val" \
+                ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=0 ENABLE_HTTPS_TLS13=1 ENABLE_HTTP3=0 \
+                SCANLEVEL=standard REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=3 CURL_HTTPS_GET=1 \
+                sh /tmp/z2bc_run.sh > "$out_log13" 2>&1 || true
+        fi
+        bc2_parse_target_summary "$out_log13" "$wins_file"
+    fi
+
+    # Always restore previous zapret2 config immediately before displaying results / prompts
+    bc2_cleanup
+    trap - INT TERM
+    ACTIVE_STRATEGY="$saved_strat"
+    save_settings
+    restore_zapret2_uci "$saved_uci" "$was_running"
+
+    echo ""
+    local win_cnt=0
+    [ -s "$wins_file" ] && win_cnt=$(wc -l < "$wins_file")
+
+    if [ "$BC2_T_DIRECT" = "1" ]; then
+        printf "${C_GREEN}[OK] Адрес '%s:%s' работает НАПРЯМУЮ без обхода DPI!${C_RESET}\n" "$PROBE_HOST" "$PROBE_PORT"
+        printf "${C_GRAY}     Если в браузере он всё же плохо открывается с zapret2 — добавьте его в ИСКЛЮЧЕНИЯ.${C_RESET}\n"
+    elif [ "$win_cnt" -gt 0 ]; then
+        printf "${C_GREEN}[OK] Найдено рабочих стратегий для '%s:%s' (%s): %d шт.${C_RESET}\n\n" "$PROBE_HOST" "$PROBE_PORT" "$proto_label" "$win_cnt"
+        local i=0 sline
+        while IFS= read -r sline; do
+            i=$((i + 1))
+            printf "  ${C_GREEN}%2d.${C_RESET} %s\n" "$i" "$sline"
+            [ "$i" -ge 15 ] && break
+        done < "$wins_file"
+        [ "$win_cnt" -gt 15 ] && printf "  ${C_GRAY}...и ещё %d стратегий.${C_RESET}\n" $((win_cnt - 15))
+        echo ""
+        printf "${C_CYAN}[i] Совет: добавьте '%s' в список ОБХОДА, чтобы zapret2 гарантированно применял обход к нему.${C_RESET}\n" "$PROBE_HOST"
+    else
+        printf "${C_RED}[!] Рабочих стратегий для '%s:%s' в режиме '%s' не найдено.${C_RESET}\n" "$PROBE_HOST" "$PROBE_PORT" "$mode"
+        [ -n "$BC2_T_ABORT" ] && printf "    Причина blockcheck2: %s\n" "$BC2_T_ABORT"
+        if [ "$tcp_syn_ok" = "0" ]; then
+            printf "${C_YELLOW}    Не проходит даже TCP SYN до %s:%s — вероятна блокировка по IP на уровне провайдера или порт закрыт.${C_RESET}\n" "$PROBE_IP" "$PROBE_PORT"
+        elif [ "$mode" = "fast" ]; then
+            printf "${C_GRAY}    Попробуйте повторить в глубоком режиме blockcheck2 (стандартные скрипты).${C_RESET}\n"
+        fi
+    fi
+
+    rm -f "$wins_file"
+
+    if [ "$interactive" = "1" ]; then
+        echo ""
+        echo "  Действия:"
+        printf "    1. Добавить '%s' в мой список ОБХОДА\n" "$PROBE_HOST"
+        printf "    2. Добавить '%s' в мой список ИСКЛЮЧЕНИЙ (не трогать через zapret2)\n" "$PROBE_HOST"
+        [ "$mode" = "fast" ] && echo "    3. Повторить пробив в ГЛУБОКОМ режиме blockcheck2 (стандартные скрипты)"
+        echo "    0. Назад"
+        printf "  Выбор: "
+        local act=""
+        ask_input act
+        case "$act" in
+            1) add_to_user_bypass "$PROBE_HOST" || true ;;
+            2) add_to_user_exclude "$PROBE_HOST" || true ;;
+            3)
+                if [ "$mode" = "fast" ]; then
+                    clear_screen
+                    run_blockcheck2_target "$raw_target" "deep" 1
+                fi
+                ;;
+        esac
+    fi
+}
+
+menu_blockcheck2_target() {
+    clear_screen
+    printf "${C_BOLD}${C_CYAN}=== [ЭКСПЕРИМЕНТАЛЬНО] ПРОБИВ СВОЕГО ДОМЕНА ИЛИ IP ЧЕРЕЗ BLOCKCHECK2 ===${C_RESET}\n"
+    printf "${C_GRAY}Запускает blockcheck2.sh точечно по одному адресу и показывает все рабочие стратегии nfqws2.\n"
+    printf "Поддерживаются домены, URL с путём, IP и нестандартные порты (например: :8443, :80, :27015).${C_RESET}\n\n"
+    printf "Примеры: portwatch-vi.xyz, https://site.org/test, 1.1.1.1:443, www.cloudflare.com:8443\n"
+    printf "Введите домен или IP (пусто — отмена): "
+    local target_in=""
+    ask_input target_in
+    [ -z "$target_in" ] && return
+
+    echo ""
+    echo "  Режим пробива:"
+    echo "    1. Быстрый (кураторский набор из 17 стратегий, ~15-30 сек)"
+    echo "    2. Глубокий (стандартные скрипты blockcheck2, ~2-4 мин)"
+    printf "  Выбор [1]: "
+    local mch="" bmode="fast"
+    ask_input mch
+    [ "$mch" = "2" ] && bmode="deep"
+
+    clear_screen
+    run_blockcheck2_target "$target_in" "$bmode" 1
+    pause
+}
+
+menu_blockcheck2_builder() {
+    clear_screen
+    printf "${C_BOLD}${C_CYAN}=== [ЭКСПЕРИМЕНТАЛЬНО] КОНСТРУКТОР СТРАТЕГИИ ЧЕРЕЗ BLOCKCHECK2 ===${C_RESET}\n"
+    printf "${C_GRAY}По очереди прогоняет blockcheck2 для YouTube, Discord (+ голос UDP STUN), CDN/сайтов и Игр\n"
+    printf "(GameFilter TCP/UDP), затем собирает '%s' и проверяет КАЖДЫЙ домен отдельно.${C_RESET}\n\n" "$BC2_STRAT_NAME"
+    echo "  1. Быстрый прогон конструктора (YT + Discord + CDN + Игры, ~2 минуты)"
+    echo "  2. Глубокий прогон конструктора (стандартные скрипты blockcheck2, ~6-12 минут)"
+    echo "  3. Пробить свой домен или IP через blockcheck2 (подобрать рабочие стратегии)"
+    echo "  0. Назад"
+    printf "\nВыбор: "
+    local ch=""
+    ask_input ch
+    case "$ch" in
+        1) clear_screen; run_blockcheck2_builder "fast" 1 "keep"; pause ;;
+        2) clear_screen; run_blockcheck2_builder "deep" 1 "keep"; pause ;;
+        3) menu_blockcheck2_target ;;
+    esac
 }
 
 run_hybrid_cli() {
@@ -2639,11 +3780,13 @@ menu_tests_and_diagnostics() {
 
         echo "  1. Тест и рейтинг стратегий Flowseal (быстрый 8 шт. / полный все)"
         printf "  ${C_CYAN}2. Собрать СВОЮ гибридную стратегию (лучшее для YouTube + Discord + CDN)${C_RESET}\n"
-        echo "  3. Тест игр (EU-узлы, высокие порты, UDP STUN, ICMP)"
-        echo "  4. Автоподбор лучшего режима Game Filter для игр"
-        echo "  5. Проверить свой IP или домен (+ добавить в обход или исключения)"
-        echo "  6. Проверить сервисы Google и видеосерверы *.googlevideo.com"
-        echo "  7. Диагностика роутера (FakeIP, fw4 offload, nftables, память)"
+        printf "  ${C_YELLOW}3. [ЭКСПЕРИМЕНТАЛЬНО] Конструктор blockcheck2 (YouTube + Discord/Голос + CDN + Игры)${C_RESET}\n"
+        printf "  ${C_YELLOW}4. [ЭКСПЕРИМЕНТАЛЬНО] Пробить свой домен или IP через blockcheck2${C_RESET}\n"
+        echo "  5. Тест игр (EU-узлы, высокие порты, UDP STUN, ICMP)"
+        echo "  6. Автоподбор лучшего режима Game Filter для игр"
+        echo "  7. Проверить свой IP или домен (напрямую vs обычная vs игровая)"
+        echo "  8. Проверить сервисы Google и видеосерверы *.googlevideo.com"
+        echo "  9. Диагностика роутера (FakeIP, fw4 offload, nftables, память)"
         echo "  0. Назад"
         printf "\nВыбор: "
         local ch=""
@@ -2651,7 +3794,9 @@ menu_tests_and_diagnostics() {
         case "$ch" in
             1) run_benchmark_menu ;;
             2) menu_hybrid_builder ;;
-            3)
+            3) menu_blockcheck2_builder ;;
+            4) menu_blockcheck2_target ;;
+            5)
                 clear_screen
                 printf "${C_BOLD}Выполняю тест игровой связности...${C_RESET}\n\n"
                 run_games_check 0
@@ -2660,10 +3805,10 @@ menu_tests_and_diagnostics() {
                 fi
                 pause
                 ;;
-            4) auto_tune_game_filter; pause ;;
-            5) menu_probe_target ;;
-            6) clear_screen; run_google_check; pause ;;
-            7) run_diagnostics; pause ;;
+            6) auto_tune_game_filter; pause ;;
+            7) menu_probe_target ;;
+            8) clear_screen; run_google_check; pause ;;
+            9) run_diagnostics; pause ;;
             0|"") break ;;
         esac
     done
@@ -2973,6 +4118,8 @@ load_settings
 case "${1:-}" in
     --auto)          auto_setup_all ;;
     --hybrid)        run_hybrid_cli "${2:-quick}" ;;
+    --blockcheck2)        run_blockcheck2_builder "${2:-fast}" 0 "${3:-keep}" ;;
+    --blockcheck2-target) run_blockcheck2_target "${2:-}" "${3:-fast}" 0 ;;
     --games)         ensure_assets_present >/dev/null && run_games_check 0 ;;
     --google)        ensure_assets_present >/dev/null && run_google_check ;;
     --probe)         ensure_assets_present >/dev/null && run_probe_target "${2:-}" 0 ;;
