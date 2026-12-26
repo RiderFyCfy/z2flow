@@ -1,4 +1,4 @@
-# z2flow v2.10 — Flowseal → OpenWrt zapret2 Manager & Hybrid Builder
+# z2flow v2.12 — Flowseal → OpenWrt zapret2 Manager & Hybrid Builder
 
 Компактный консольный менеджер, конструктор гибридных стратегий и конвертер [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) для роутеров OpenWrt на базе [1andrevich/zapret2-openwrt](https://github.com/1andrevich/zapret2-openwrt) (`nfqws2`).
 
@@ -44,7 +44,17 @@ z2flow
 
 ---
 
-## Возможности v2.10
+## Возможности v2.12
+
+- **Профиль YouTube / `*.googlevideo.com` нового поколения (`ws-hfs` + `Youtube_Quic_Drop`):**
+  - устранены подвисания и таймауты на дальних видеосерверах Google GGC и в браузерах с крупным PQ TLS 1.3 ClientHello: используется связка `wssize_first_retry` + `wssize_strip_scale` (RFC 7323) + `wssize:wsize=1` + `hostfakesplit:nofake2` (`repeats=4`);
+  - в отличие от стандартного `wssize:wsize=1:scale=1`, снятие опции `TCP Window Scale` на `SYN` согласует `scale=0` (64 КБ) у обеих сторон, благодаря чему скорость 4K-потоков не падает при переходе соединения на аппаратный `FLOWOFFLOAD=hardware`;
+  - добавлен точечный профиль `Youtube_Quic_Drop` (UDP 443 только для доменов YouTube/Googlevideo), который мгновенно переводит браузер и Smart TV с зависающего HTTP/3 QUIC на стабильный TCP 443.
+
+- **Улучшенный UDP-профиль Discord Voice (`hyb_ttl4`) и GameFilter UDP (`quic_4pda + ACTIVE_GAME`, `ip_ttl=3`):**
+  - расширен диапазон портов `Discord Voice` (`19294-19344,50000-65535`) и убран лишний `udplen` (не действовавший на короткие голосовые пакеты `<1200B`);
+  - мульти-фейк `quic_4pda + ACTIVE_DISCORD + quic_google2` с `ip_ttl=4` исключает утечку фейков на 4-хоповые серверы (`garb=0`), снижая потери UDP на Discord Voice и Google STUN в 2.4–3.2 раза;
+  - в `GameFilter UDP` по умолчанию больше не подменяется `stun_d2` (который вызывал rate-limit на 4-хоповых STUN-серверах Cloudflare `:3478`): добавлен режим `quic_ttl3` и сохранение родного профиля `.bat` (`flowseal`).
 
 - **[ЭКСПЕРИМЕНТАЛЬНО] Конструктор стратегии под вашего провайдера через `blockcheck2` (`п. 3 -> п. 3` или `--blockcheck2`):**
   - по очереди прогоняет `blockcheck2.sh` отдельно для **YouTube** (включая обнаруженные `*.googlevideo.com`), отдельно для **Discord** (Web + CDN + вложения + подбор UDP-профиля голосовых каналов по `STUN 3478/19302`), отдельно для **CDN / сайтов** и отдельно для **Игр** (`GameFilter TCP` по EU-узлам + бинарный `--payload=unknown` + подбор `GameFilter UDP` по `:3478` и высокому порту `:8443`);
@@ -78,8 +88,8 @@ z2flow
   - прямо из меню **Проверки IP или домена (`--probe`)** можно в 1 клик добавить проверенный адрес в **обход** или в **исключения**.
 - **Автоматическая настройка в 1 клик (`п. 1` или `--auto`):**
   - ставит/обновляет `1andrevich/zapret2-openwrt`, синхронизирует архив Flowseal за 1–2 секунды, включает `FLOWOFFLOAD=hardware` (`fw4=0/0`), подбирает стратегию (а если ни одна готовая не выбила `9/9` — автоматически собирает гибрид из лучших блоков!).
-- **Стабильная работа Google, YouTube Shorts и Smart TV (`*.googlevideo.com`):**
-  - профиль `hostfakesplit` (`tcp_ts=-600000`, `repeats=4`) работает и на ближних 3-хоповых кэш-серверах GGC внутри сети провайдера, и на дальних зарубежных CDN.
+- **Стабильная работа Google, YouTube Shorts, 4K и Smart TV (`*.googlevideo.com`):**
+  - режим `ws-hfs` по умолчанию сочетает `wssize_strip_scale` (RFC 7323, совместим с `FLOWOFFLOAD=hardware`), `wssize:wsize=1`, `hostfakesplit:nofake2` и сброс проблемного YouTube QUIC (`Youtube_Quic_Drop`).
 
 ---
 

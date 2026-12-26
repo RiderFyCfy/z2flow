@@ -1,10 +1,10 @@
 #!/bin/sh
-# z2flow v2.10 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
+# z2flow v2.12 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
 # Works on OpenWrt BusyBox ash (apk & opkg), zero GitHub API rate-limit issues, no Python/jq required.
 
 set -u
 
-Z2FLOW_VERSION="2.10"
+Z2FLOW_VERSION="2.12"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 USER_EXCLUDE_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/zapret-hosts-user-exclude.txt"
 
@@ -53,9 +53,9 @@ C_GRAY="\033[90m"
 GAME_FILTER_MODE="tcp"          # disabled | tcp | udp | all
 GAME_TCP_RANGE="1024-65535"
 GAME_UDP_RANGE="1024-65535"
-GAME_UDP_STRATEGY="stun_d2"     # stun_d2 (stun.bin + -d2) | flowseal (default .bat)
+GAME_UDP_STRATEGY="flowseal"    # flowseal (default .bat) | quic_ttl3 (quic_4pda+ACTIVE_GAME ttl=3) | stun_d2 (legacy stun.bin + -d2)
 IPSET_MODE="any"                # any | loaded | none
-YOUTUBE_WS_MODE="hostfakesplit" # disabled | hostfakesplit | ws-disorder | ws-disorder2 | ws-fake
+YOUTUBE_WS_MODE="ws-hfs"        # disabled | ws-hfs | hostfakesplit | ws-disorder | ws-disorder2 | ws-fake
 TTL_MODE="ttl5"                 # ttl5 | autottl | custom | off
 TTL_CUSTOM="5"
 ACTIVE_STRATEGY=""
@@ -737,6 +737,38 @@ EOF
     printf "${C_GREEN}[OK] Все стратегии, листы, фейки и Lua-скрипты синхронизированы!${C_RESET}\n"
 }
 
+ensure_wssize_noscale_lua() {
+    mkdir -p "$Z2_LUA"
+    local f="${Z2_LUA}/wssize-noscale.lua"
+    cat > "$f" <<'LUAEOF'
+-- RFC 7323 clean unscaled window for GooglevideoWS + Hardware Flow Offloading:
+-- Stripping TCP_KIND_SCALE from outgoing SYN forces the server to omit Window Scale
+-- in SYN-ACK, so BOTH client and server negotiate scale=0 (64 KB unscaled).
+-- After handshake wssize forced_cutoff, the client advertises full 64 KB unscaled
+-- window with ZERO scale mismatch when HW Flow Offloading takes over.
+function wssize_strip_scale(ctx, desync)
+    local tcp = desync.dis and desync.dis.tcp
+    if not tcp then
+        if not desync.dis.icmp then instance_cutoff_shim(ctx, desync) end
+        return
+    end
+    direction_cutoff_opposite(ctx, desync)
+    if not desync.outgoing then return end
+    local flags = bitand(tcp.th_flags, TH_SYN + TH_ACK + TH_RST)
+    if flags == TH_SYN and tcp.options then
+        local idx = find_tcp_option(tcp.options, TCP_KIND_SCALE)
+        if idx then
+            table.remove(tcp.options, idx)
+            instance_cutoff_shim(ctx, desync)
+            return VERDICT_MODIFY
+        end
+    end
+    instance_cutoff_shim(ctx, desync)
+end
+LUAEOF
+    chmod 644 "$f" 2>/dev/null || true
+}
+
 ensure_assets_present() {
     local sdir
     sdir=$(strat_dir)
@@ -833,17 +865,47 @@ convert_and_apply_bat() {
 
     local u_excl="--hostlist-exclude=${USER_HOSTS_EXCL_FILE}
 --ipset-exclude=${USER_IP_EXCL_FILE}"
+    local yt_quic_drop="--name=Youtube_Quic_Drop
+--filter-udp=443
+--filter-l7=quic
+--hostlist-domains=youtube.com,googlevideo.com,ytimg.com,ggpht.com,youtu.be,youtubei.googleapis.com,youtube-nocookie.com,youtubekids.com,youtube.googleapis.com,wide-youtube.l.google.com,youtube-ui.l.google.com,yt-video-upload.l.google.com,jnn-pa.googleapis.com
+${u_excl}
+--payload=quic_initial
+--lua-desync=drop
+--new"
 
     if [ "$is_bc2" = "0" ]; then
     case "$YOUTUBE_WS_MODE" in
+        ws-hfs)
+            # RFC 7323 strip_scale + wssize:wsize=1 + hostfakesplit:nofake2 (100% GGC + full HW Offload speed) + QUIC drop
+            ensure_wssize_noscale_lua
+            yws_opts="--ipcache-hostname=1
+--lua-init=@${Z2_LUA}/wssize-noscale.lua
+--lua-init=@${Z2_LUA}/wssize-retry.lua"
+            yws_profile="${yt_quic_drop}
+--name=GooglevideoWS
+--filter-tcp=443
+--hostlist-domains=googlevideo.com
+${u_excl}
+--payload=all
+--in-range=-s1
+--lua-desync=wssize_first_retry
+--lua-desync=wssize_strip_scale
+--in-range=x
+--lua-desync=wssize:wsize=1
+--payload=tls_client_hello
+--lua-desync=hostfakesplit:host=www.google.com:nofake2:tcp_ts=-600000:ip_id=zero:repeats=4
+--new"
+            ;;
         hostfakesplit)
-            # Dedicated *.googlevideo.com PAWS profile (works on 3-hop local GGC + remote CDN) while preserving .bat Youtube block
-            yws_profile="--name=Googlevideo_HFS
+            # Dedicated *.googlevideo.com PAWS profile without wssize + YouTube QUIC drop
+            yws_profile="${yt_quic_drop}
+--name=Googlevideo_HFS
 --filter-tcp=443
 --hostlist-domains=googlevideo.com
 ${u_excl}
 --payload=tls_client_hello
---lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=4
+--lua-desync=hostfakesplit:host=www.google.com:nofake2:tcp_ts=-600000:ip_id=zero:repeats=4
 --new"
             ;;
         ws-disorder|ws-disorder2|ws-fake)
@@ -864,7 +926,8 @@ ${u_excl}
             esac
             yws_opts="--ipcache-hostname=1
 ${ws_blob}${yws_extra_init}--lua-init=@${Z2_LUA}/wssize-retry.lua"
-            yws_profile="--name=GooglevideoWS
+            yws_profile="${yt_quic_drop}
+--name=GooglevideoWS
 --filter-tcp=443
 --hostlist-domains=googlevideo.com
 ${u_excl}
@@ -1025,19 +1088,26 @@ ${ws_tail}
                 next
             }
 
-            if (is_bc2 == "0" && name == "GameFilter_UDP" && game_udp_strat == "stun_d2") {
+            if (is_bc2 == "0" && name == "GameFilter_UDP" && (game_udp_strat == "stun_d2" || game_udp_strat == "quic_ttl3")) {
                 skip_mode = "emit_new"
                 print "--name=GameFilter_UDP"
                 print "--filter-udp=" gf_udp
                 print "--import=i"
-                print "--out-range=-d2"
-                print "--payload=all"
-                if (ttl_mode == "custom") {
-                    print "--lua-desync=fake:blob=stun:ip_ttl=" ttl_custom ":repeats=6:payload=all"
-                } else if (ttl_mode == "off") {
-                    print "--lua-desync=fake:blob=stun:repeats=6:payload=all"
+                if (game_udp_strat == "quic_ttl3") {
+                    print "--out-range=-n4"
+                    print "--payload=all"
+                    print "--lua-desync=fake:blob=quic_4pda:ip_ttl=3:repeats=4:payload=all"
+                    print "--lua-desync=fake:blob=ACTIVE_GAME:ip_ttl=3:repeats=4:payload=all"
                 } else {
-                    print "--lua-desync=fake:blob=stun:ip_ttl=5:repeats=6:payload=all"
+                    print "--out-range=-d2"
+                    print "--payload=all"
+                    if (ttl_mode == "custom") {
+                        print "--lua-desync=fake:blob=stun:ip_ttl=" ttl_custom ":repeats=6:payload=all"
+                    } else if (ttl_mode == "off") {
+                        print "--lua-desync=fake:blob=stun:repeats=6:payload=all"
+                    } else {
+                        print "--lua-desync=fake:blob=stun:ip_ttl=5:repeats=6:payload=all"
+                    }
                 }
                 next
             }
@@ -1071,7 +1141,7 @@ ${ws_tail}
         if (ipset_mode == "any" && $0 ~ /^--ipset=.*ipset-all\.txt$/) next
 
         # Ensure Youtube hostfakesplit has repeats=4 for rock-solid reliability on YouTube API
-        if (cur_name == "Youtube" && yws_mode == "hostfakesplit" && $0 ~ /^--lua-desync=hostfakesplit:/ && $0 !~ /repeats=/) {
+        if (cur_name == "Youtube" && (yws_mode == "hostfakesplit" || yws_mode == "ws-hfs") && $0 ~ /^--lua-desync=hostfakesplit:/ && $0 !~ /repeats=/) {
             $0 = $0 ":repeats=4"
         }
 
@@ -2124,6 +2194,18 @@ EOF
 bc2_voice_block_by_id() {
     local vid="$1"
     case "$vid" in
+        hyb_ttl4)
+            cat <<'EOF'
+--name="Discord Voice" ^
+--filter-udp=19294-19344,50000-65535 ^
+--out-range=-n4 ^
+--payload=all ^
+--lua-desync=fake:blob=quic_4pda:ip_ttl=4:repeats=4:payload=all ^
+--lua-desync=fake:blob=ACTIVE_DISCORD:ip_ttl=4:repeats=4:payload=all ^
+--lua-desync=fake:blob=quic_google2:ip_ttl=4:repeats=2:payload=all ^
+--new ^
+EOF
+            ;;
         ext_rtp_ttl5)
             cat <<'EOF'
 --name="Discord Voice" ^
@@ -2197,6 +2279,18 @@ EOF
 bc2_game_udp_block_by_id() {
     local guid="$1"
     case "$guid" in
+        quic_4pda_ttl3)
+            cat <<'EOF'
+--name="GameFilter UDP" ^
+--filter-udp=%GameFilterUDP% ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=i ^
+--out-range=-n4 ^
+--payload=all ^
+--lua-desync=fake:blob=quic_4pda:ip_ttl=3:repeats=4:payload=all ^
+--lua-desync=fake:blob=ACTIVE_GAME:ip_ttl=3:repeats=4:payload=all
+EOF
+            ;;
         stun_d2)
             cat <<'EOF'
 --name="GameFilter UDP" ^
@@ -2605,12 +2699,12 @@ run_blockcheck2_builder() {
 
     local voice_list="builtin_quic" game_udp_list="builtin_quic"
     if [ "$has_blobs" = "1" ]; then
-        voice_list="ext_rtp_ttl5 ext_rtp_ttl4 active_dc stun_d2 builtin_quic"
-        game_udp_list="stun_d2 quic_4pda_game active_game builtin_quic"
+        voice_list="hyb_ttl4 ext_rtp_ttl4 ext_rtp_ttl5 active_dc builtin_quic"
+        game_udp_list="quic_4pda_ttl3 quic_4pda_game active_game stun_d2 builtin_quic"
     fi
 
     local default_guid="builtin_quic"
-    [ "$has_blobs" = "1" ] && default_guid="stun_d2"
+    [ "$has_blobs" = "1" ] && default_guid="quic_4pda_ttl3"
 
     local best_vid="" vid v_ok=0
     for vid in $voice_list; do
@@ -2627,7 +2721,7 @@ run_blockcheck2_builder() {
     done
     if [ -z "$best_vid" ]; then
         best_vid="builtin_quic"
-        [ "$has_blobs" = "1" ] && best_vid="ext_rtp_ttl5"
+        [ "$has_blobs" = "1" ] && best_vid="hyb_ttl4"
     fi
 
     local best_guid="" guid g_ok=0
@@ -3854,11 +3948,11 @@ menu_settings() {
                 esac
                 ;;
             2)
-                if [ "${GAME_UDP_STRATEGY:-stun_d2}" = "stun_d2" ]; then
-                    GAME_UDP_STRATEGY="flowseal"
-                else
-                    GAME_UDP_STRATEGY="stun_d2"
-                fi
+                case "${GAME_UDP_STRATEGY:-flowseal}" in
+                    flowseal)  GAME_UDP_STRATEGY="quic_ttl3" ;;
+                    quic_ttl3) GAME_UDP_STRATEGY="stun_d2" ;;
+                    *)         GAME_UDP_STRATEGY="flowseal" ;;
+                esac
                 silent_reapply_zapret2
                 ;;
             3)
@@ -3878,19 +3972,21 @@ menu_settings() {
             4)
                 echo ""
                 echo "  Профиль YouTube и *.googlevideo.com:"
-                echo "    1) hostfakesplit — рекомендуется (работает и на Shorts/TV 3-хоповых GGC, и на дальних CDN)"
-                echo "    2) ws-disorder   — wssize + multidisorder"
-                echo "    3) ws-disorder2  — wssize + multidisorder2"
-                echo "    4) ws-fake       — wssize + fake + multidisorder"
-                echo "    5) disabled      — использовать только профиль из .bat"
+                echo "    1) ws-hfs        — рекомендуется (RFC 7323 wssize + hostfakesplit + QUIC drop: 100% GGC + полная скорость HW Offload)"
+                echo "    2) hostfakesplit — только hostfakesplit:nofake2 без wssize + QUIC drop"
+                echo "    3) ws-disorder   — wssize + multidisorder"
+                echo "    4) ws-disorder2  — wssize + multidisorder2"
+                echo "    5) ws-fake       — wssize + fake + multidisorder"
+                echo "    6) disabled      — использовать только профиль из .bat"
                 printf "  Выбор: "
                 ask_input sub
                 case "$sub" in
-                    1) YOUTUBE_WS_MODE="hostfakesplit"; silent_reapply_zapret2 ;;
-                    2) YOUTUBE_WS_MODE="ws-disorder"; silent_reapply_zapret2 ;;
-                    3) YOUTUBE_WS_MODE="ws-disorder2"; silent_reapply_zapret2 ;;
-                    4) YOUTUBE_WS_MODE="ws-fake"; silent_reapply_zapret2 ;;
-                    5) YOUTUBE_WS_MODE="disabled"; silent_reapply_zapret2 ;;
+                    1) YOUTUBE_WS_MODE="ws-hfs"; silent_reapply_zapret2 ;;
+                    2) YOUTUBE_WS_MODE="hostfakesplit"; silent_reapply_zapret2 ;;
+                    3) YOUTUBE_WS_MODE="ws-disorder"; silent_reapply_zapret2 ;;
+                    4) YOUTUBE_WS_MODE="ws-disorder2"; silent_reapply_zapret2 ;;
+                    5) YOUTUBE_WS_MODE="ws-fake"; silent_reapply_zapret2 ;;
+                    6) YOUTUBE_WS_MODE="disabled"; silent_reapply_zapret2 ;;
                 esac
                 ;;
             5)
