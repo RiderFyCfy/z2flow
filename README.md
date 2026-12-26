@@ -1,4 +1,4 @@
-# z2flow v2.12 — Flowseal → OpenWrt zapret2 Manager & Hybrid Builder
+# z2flow v2.13 — Flowseal → OpenWrt zapret2 Manager & Hybrid Builder
 
 Компактный консольный менеджер, конструктор гибридных стратегий и конвертер [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) для роутеров OpenWrt на базе [1andrevich/zapret2-openwrt](https://github.com/1andrevich/zapret2-openwrt) (`nfqws2`).
 
@@ -44,7 +44,13 @@ z2flow
 
 ---
 
-## Возможности v2.12
+## Возможности v2.13
+
+- **Надёжность, аудит BusyBox `ash` и исправления v2.13:**
+  - устранены GNU-специфичные regex `\?` в `sed` (на OpenWrt musl BusyBox ссылки `https://...` больше не обрезались в `https`), добавлена строгая валидация IPv4-октетов (`0..255`), CIDR (`0..32`), отсечение `?query`/`#hash` и защита от дефисов/пустых аргументов;
+  - `update_exclude_from_repo` теперь объединяет список исключений с GitHub и ваши личные исключения, автоматически удаляя домены из приоритетного списка обхода;
+  - `is_zapret2_running` переведён на `pidof nfqws2` (нет ложных срабатываний на просмотр логов), `overlay_free_kb` переведён на POSIX `df -Pk`, `install_self_binary` проверяет синтаксис `sh -n` перед атомарной заменой, добавлены `--help`, чистый выход при EOF и корректная отмена `blockcheck2` по `Ctrl+C`;
+  - усилена отказоустойчивость конвертера и бэкапа: проверка `tar`, защита при отсутствии `wssize-retry.lua`, сохранение портов Discord при узких игровых диапазонах, перенос `--ipcache-*` в гибриде и уважение `IPSET_MODE` / `TTL_MODE` в `GameFilter_UDP`.
 
 - **Профиль YouTube / `*.googlevideo.com` нового поколения (`ws-hfs` + `Youtube_Quic_Drop`):**
   - устранены подвисания и таймауты на дальних видеосерверах Google GGC и в браузерах с крупным PQ TLS 1.3 ClientHello: используется связка `wssize_first_retry` + `wssize_strip_scale` (RFC 7323) + `wssize:wsize=1` + `hostfakesplit:nofake2` (`repeats=4`);
@@ -115,6 +121,7 @@ z2flow --list                           # Список доступных стр
 z2flow --update-assets                  # Синхронизировать стратегии, листы, .bin и Lua одним архивом
 z2flow --update-exclude                 # Обновить только список исключений из репозитория z2flow
 z2flow --apply "general (EXP).bat"      # Сконвертировать и применить конкретную стратегию
+z2flow --help                           # Справка по всем CLI-командам
 ```
 
 ---

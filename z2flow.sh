@@ -1,10 +1,10 @@
 #!/bin/sh
-# z2flow v2.12 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
+# z2flow v2.13 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
 # Works on OpenWrt BusyBox ash (apk & opkg), zero GitHub API rate-limit issues, no Python/jq required.
 
 set -u
 
-Z2FLOW_VERSION="2.12"
+Z2FLOW_VERSION="2.13"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 USER_EXCLUDE_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/zapret-hosts-user-exclude.txt"
 
@@ -68,14 +68,15 @@ clear_screen() {
 }
 
 ask_input() {
-    local _val=""
-    if [ -r /dev/tty ]; then
-        IFS= read -r _val </dev/tty || true
+    local _val="" _rc=0
+    if (exec </dev/tty) 2>/dev/null; then
+        IFS= read -r _val </dev/tty || _rc=$?
     else
-        IFS= read -r _val || true
+        IFS= read -r _val || _rc=$?
     fi
     _val=$(printf '%s' "$_val" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
     eval "$1=\"\$_val\""
+    return $_rc
 }
 
 is_yes() {
@@ -99,7 +100,7 @@ pause() {
 
 overlay_free_kb() {
     local kb
-    kb=$(df -k /overlay 2>/dev/null | awk 'NR==2 {print $4}')
+    kb=$(df -Pk /overlay 2>/dev/null | awk 'NR==2 {print $4}')
     [ -n "$kb" ] && echo "$kb" || echo "99999"
 }
 
@@ -189,7 +190,7 @@ get_zapret2_version() {
 }
 
 is_zapret2_running() {
-    ps | grep -v grep | grep -q "nfqws2"
+    pidof nfqws2 >/dev/null 2>&1
 }
 
 get_current_strategy() {
@@ -264,9 +265,6 @@ resolve_ipv4() {
             }
         }
     ')
-    if [ -z "$ip" ]; then
-        ip=$(printf "%s\n" "$out" | sed -n 's/^Address[0-9 ]*:[[:space:]]*\([0-9][0-9.]*\)$/\1/p' | grep -v '^127\.' | head -n 1)
-    fi
     echo "$ip"
 }
 
@@ -358,7 +356,7 @@ run_diagnostics() {
     printf "${C_BOLD}1. Система и память:${C_RESET}\n"
     printf "   Архитектура: %s | Пакеты: %s\n" "$(get_arch)" "$(pkg_mgr)"
     printf "   Свободно в /overlay: %s КБ | в /tmp (RAM): %s КБ\n" \
-        "$(overlay_free_kb)" "$(df -k /tmp 2>/dev/null | awk 'NR==2 {print $4}')"
+        "$(overlay_free_kb)" "$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')"
 
     printf "\n${C_BOLD}2. Служба zapret2 и nftables:${C_RESET}\n"
     if is_zapret2_installed; then
@@ -425,6 +423,10 @@ run_diagnostics() {
 install_zapret2_latest() {
     local pm arch ext tag z2_pkg luci_pkg url_base
     pm=$(pkg_mgr)
+    if [ "$pm" = "unknown" ]; then
+        printf "${C_RED}[!] Не найден пакетный менеджер (apk или opkg).${C_RESET}\n"
+        return 1
+    fi
     arch=$(get_arch)
     [ "$pm" = "apk" ] && ext="apk" || ext="ipk"
 
@@ -458,7 +460,7 @@ install_zapret2_latest() {
         apk add --allow-untrusted "/tmp/${z2_pkg}" "/tmp/${luci_pkg}" || apk add --allow-untrusted "/tmp/${z2_pkg}"
     else
         opkg update >/dev/null 2>&1 || true
-        opkg install "/tmp/${z2_pkg}" "/tmp/${luci_pkg}" || opkg install "/tmp/${z2_pkg}"
+        opkg install --force-reinstall "/tmp/${z2_pkg}" "/tmp/${luci_pkg}" || opkg install --force-reinstall "/tmp/${z2_pkg}"
     fi
     rm -f "/tmp/${z2_pkg}" "/tmp/${luci_pkg}"
 
@@ -491,6 +493,10 @@ menu_install_remove_zapret2() {
     clear_screen
     local pm arch
     pm=$(pkg_mgr)
+    if [ "$pm" = "unknown" ]; then
+        printf "${C_RED}[!] Не найден пакетный менеджер (apk или opkg).${C_RESET}\n"
+        return 1
+    fi
     arch=$(get_arch)
     if is_zapret2_installed; then
         printf "${C_GREEN}zapret2 установлен:${C_RESET} %s (arch: %s, pkg: %s)\n\n" "$(get_zapret2_version)" "$arch" "$pm"
@@ -621,14 +627,33 @@ build_sorted_strategy_list() {
 
 update_exclude_from_repo() {
     mkdir -p "$Z2_IPSET"
+    ensure_user_lists
     local tmp_ex="${CACHE_DIR}/repo_exclude.txt"
+    local merged="${CACHE_DIR}/merged_exclude.txt"
     if http_get "$USER_EXCLUDE_URL" "$tmp_ex" 2>/dev/null && [ -s "$tmp_ex" ]; then
-        tr -d '\r' < "$tmp_ex" | sed -e 's/^[[:space:]]*//;s/[[:space:]]*$//' -e '/^$/d' > "$USER_HOSTS_EXCL_FILE"
-        rm -f "$tmp_ex"
-        printf "  ${C_GREEN}OK${C_RESET} %s (%s строк) <- GitHub\n" "$USER_HOSTS_EXCL_FILE" "$(wc -l < "$USER_HOSTS_EXCL_FILE")"
+        # Merge repo exclusions with existing user exclusions while respecting explicit bypass entries
+        {
+            tr -d '\r' < "$tmp_ex"
+            [ -f "$USER_HOSTS_EXCL_FILE" ] && tr -d '\r' < "$USER_HOSTS_EXCL_FILE"
+        } | sed -e 's/^[[:space:]]*//;s/[[:space:]]*$//' -e '/^$/d' -e '/^domain\.example\.abc$/d' | \
+        awk -v bypass_f="$USER_HOSTS_FILE" '
+            BEGIN {
+                while ((getline b < bypass_f) > 0) {
+                    gsub(/\r/, "", b); sub(/^[ \t]+/, "", b); sub(/[ \t]+$/, "", b)
+                    if (b != "" && b !~ /^#/ && b != "domain.example.abc") skip[b] = 1
+                }
+                close(bypass_f)
+            }
+            !skip[$0] && !seen[$0]++ { print $0 }
+        ' > "$merged"
+        if [ -s "$merged" ]; then
+            mv -f "$merged" "$USER_HOSTS_EXCL_FILE"
+        fi
+        rm -f "$tmp_ex" "$merged"
+        printf "  ${C_GREEN}OK${C_RESET} %s (%s строк, с сохранением ваших записей) <- GitHub\n" "$USER_HOSTS_EXCL_FILE" "$(wc -l < "$USER_HOSTS_EXCL_FILE")"
         return 0
     fi
-    rm -f "$tmp_ex"
+    rm -f "$tmp_ex" "$merged"
     printf "  ${C_YELLOW}[!] Не удалось скачать %s${C_RESET}\n" "$USER_EXCLUDE_URL"
     return 1
 }
@@ -668,14 +693,20 @@ EOF
         return 1
     fi
 
-    # Update general*.bat while preserving any user custom*.bat (such as custom (HYBRID BEST).bat)
-    rm -f "${sdir}"/general*.bat 2>/dev/null || true
+    # Update general*.bat only if archive actually contains strategies (preserve custom*.bat)
     local bat_count=0 bf
     for bf in "${src_root}"/general*.bat; do
-        [ -f "$bf" ] || continue
-        cp -f "$bf" "${sdir}/$(basename "$bf")"
-        bat_count=$((bat_count + 1))
+        [ -f "$bf" ] && bat_count=$((bat_count + 1))
     done
+    if [ "$bat_count" -gt 0 ]; then
+        rm -f "${sdir}"/general*.bat 2>/dev/null || true
+        bat_count=0
+        for bf in "${src_root}"/general*.bat; do
+            [ -f "$bf" ] || continue
+            cp -f "$bf" "${sdir}/$(basename "$bf")"
+            bat_count=$((bat_count + 1))
+        done
+    fi
     printf "  ${C_GREEN}OK${C_RESET} Стратегии .bat: %d шт.\n" "$bat_count"
 
     local lua_count=0 lf base_lf
@@ -686,7 +717,7 @@ EOF
             zapret-*.lua) continue ;;
             blobs.lua)
                 tr -d '\r' < "$lf" | \
-                    sed 's|local folders = { "", "bin/" }|local folders = { "/opt/zapret2/files/fake/flowseal/", "/opt/zapret2/files/fake/" }|' \
+                    sed 's|local folders = {[[:space:]]*"",[[:space:]]*"bin/"[[:space:]]*}|local folders = { "/opt/zapret2/files/fake/flowseal/", "/opt/zapret2/files/fake/" }|' \
                     > "${Z2_LUA}/flowseal-blobs.lua"
                 lua_count=$((lua_count + 1))
                 ;;
@@ -696,7 +727,8 @@ EOF
                 ;;
         esac
     done
-    printf "  ${C_GREEN}OK${C_RESET} Lua-скрипты: %d шт.\n" "$lua_count"
+    ensure_wssize_noscale_lua
+    printf "  ${C_GREEN}OK${C_RESET} Lua-скрипты: %d шт. (+ wssize-noscale.lua)\n" "$lua_count"
 
     local bin_count=0 binf
     for binf in "${src_root}"/bin/*.bin; do
@@ -804,14 +836,18 @@ silent_reapply_zapret2() {
 # CONVERT .BAT -> OPENWRT ZAPRET2 & APPLY (WITH USER PRIORITY & EXCLUSIONS)
 # ==============================================================================
 convert_and_apply_bat() {
-    local strat_name="$1"
+    local strat_name="${1:-}"
     local quiet="${2:-0}"
+    if [ -z "$strat_name" ]; then
+        [ "$quiet" = "0" ] && printf "${C_RED}[!] Не указано имя стратегии.${C_RESET}\n"
+        return 1
+    fi
     local sdir bat_file out_opt
     sdir=$(strat_dir)
     bat_file="${sdir}/${strat_name}"
     out_opt="${CACHE_DIR}/converted_opt.txt"
 
-    if [ ! -s "$bat_file" ]; then
+    if [ ! -f "$bat_file" ] || [ ! -s "$bat_file" ]; then
         case "$strat_name" in
             custom*)
                 [ "$quiet" = "0" ] && printf "${C_RED}[!] Гибридная стратегия ещё не собрана.${C_RESET}\n"
@@ -833,20 +869,36 @@ convert_and_apply_bat() {
     list_has_real_entries "$USER_HOSTS_FILE" "domain.example.abc" && has_user_dom=1
     list_has_real_entries "$USER_IP_FILE" "203.0.113.113/32" && has_user_ip=1
 
-    local gf_tcp="12" gf_udp="12" ports_tcp="80,443,2053,2083,2087,2096,8443" ports_udp="443,19294-19344,50000-50100"
+    local gf_tcp="12" gf_udp="12" ports_tcp="80,443,2053,2083,2087,2096,8443" ports_udp="443,19294-19344,50000-65535"
     case "$GAME_FILTER_MODE" in
         all)
             gf_tcp="$GAME_TCP_RANGE"; gf_udp="$GAME_UDP_RANGE"
-            ports_tcp="80,443,${GAME_TCP_RANGE}"
-            ports_udp="443,${GAME_UDP_RANGE}"
+            if [ "$GAME_TCP_RANGE" = "1024-65535" ]; then
+                ports_tcp="80,443,${GAME_TCP_RANGE}"
+            else
+                ports_tcp="80,443,2053,2083,2087,2096,8443,${GAME_TCP_RANGE}"
+            fi
+            if [ "$GAME_UDP_RANGE" = "1024-65535" ]; then
+                ports_udp="443,${GAME_UDP_RANGE}"
+            else
+                ports_udp="443,19294-19344,50000-65535,${GAME_UDP_RANGE}"
+            fi
             ;;
         tcp)
             gf_tcp="$GAME_TCP_RANGE"
-            ports_tcp="80,443,${GAME_TCP_RANGE}"
+            if [ "$GAME_TCP_RANGE" = "1024-65535" ]; then
+                ports_tcp="80,443,${GAME_TCP_RANGE}"
+            else
+                ports_tcp="80,443,2053,2083,2087,2096,8443,${GAME_TCP_RANGE}"
+            fi
             ;;
         udp)
             gf_udp="$GAME_UDP_RANGE"
-            ports_udp="443,${GAME_UDP_RANGE}"
+            if [ "$GAME_UDP_RANGE" = "1024-65535" ]; then
+                ports_udp="443,${GAME_UDP_RANGE}"
+            else
+                ports_udp="443,19294-19344,50000-65535,${GAME_UDP_RANGE}"
+            fi
             ;;
     esac
 
@@ -879,10 +931,11 @@ ${u_excl}
         ws-hfs)
             # RFC 7323 strip_scale + wssize:wsize=1 + hostfakesplit:nofake2 (100% GGC + full HW Offload speed) + QUIC drop
             ensure_wssize_noscale_lua
-            yws_opts="--ipcache-hostname=1
+            if [ -f "${Z2_LUA}/wssize-retry.lua" ]; then
+                yws_opts="--ipcache-hostname=1
 --lua-init=@${Z2_LUA}/wssize-noscale.lua
 --lua-init=@${Z2_LUA}/wssize-retry.lua"
-            yws_profile="${yt_quic_drop}
+                yws_profile="${yt_quic_drop}
 --name=GooglevideoWS
 --filter-tcp=443
 --hostlist-domains=googlevideo.com
@@ -896,6 +949,16 @@ ${u_excl}
 --payload=tls_client_hello
 --lua-desync=hostfakesplit:host=www.google.com:nofake2:tcp_ts=-600000:ip_id=zero:repeats=4
 --new"
+            else
+                yws_profile="${yt_quic_drop}
+--name=Googlevideo_HFS
+--filter-tcp=443
+--hostlist-domains=googlevideo.com
+${u_excl}
+--payload=tls_client_hello
+--lua-desync=hostfakesplit:host=www.google.com:nofake2:tcp_ts=-600000:ip_id=zero:repeats=4
+--new"
+            fi
             ;;
         hostfakesplit)
             # Dedicated *.googlevideo.com PAWS profile without wssize + YouTube QUIC drop
@@ -956,7 +1019,7 @@ ${ws_tail}
         -v z2_lua="${Z2_LUA}/" \
         -v gf_tcp="$gf_tcp" \
         -v gf_udp="$gf_udp" \
-        -v game_udp_strat="${GAME_UDP_STRATEGY:-stun_d2}" \
+        -v game_udp_strat="${GAME_UDP_STRATEGY:-flowseal}" \
         -v ipset_mode="$IPSET_MODE" \
         -v yws_mode="$YOUTUBE_WS_MODE" \
         -v yws_opts="$yws_opts" \
@@ -971,7 +1034,7 @@ ${ws_tail}
         for (i = 1; i <= n; i++) {
             tok = parts[i]
             if (tok == "") continue
-            if (tok == "--hostlist-exclude=" u_hosts_excl || tok == "--ipset-exclude=" u_ip_excl) {
+            if (tok == "--hostlist-exclude=" u_hosts_excl || tok == "--ipset-exclude=" u_ip_excl || tok == "--import=i") {
                 if (seen_excl[tok]++) continue
             }
             print tok
@@ -1092,6 +1155,7 @@ ${ws_tail}
                 skip_mode = "emit_new"
                 print "--name=GameFilter_UDP"
                 print "--filter-udp=" gf_udp
+                if (ipset_mode != "any") print "--ipset=" z2_lists "ipset-all.txt"
                 print "--import=i"
                 if (game_udp_strat == "quic_ttl3") {
                     print "--out-range=-n4"
@@ -1101,7 +1165,7 @@ ${ws_tail}
                 } else {
                     print "--out-range=-d2"
                     print "--payload=all"
-                    if (ttl_mode == "custom") {
+                    if (ttl_mode == "custom" || ttl_mode == "autottl") {
                         print "--lua-desync=fake:blob=stun:ip_ttl=" ttl_custom ":repeats=6:payload=all"
                     } else if (ttl_mode == "off") {
                         print "--lua-desync=fake:blob=stun:repeats=6:payload=all"
@@ -1119,8 +1183,8 @@ ${ws_tail}
             }
 
             print "--name=" name
-            # Ensure Youtube and Discord_Media also respect user exclusions
-            if (name == "Youtube" || name == "Discord_Media") {
+            # Ensure Youtube, Googlevideo, and Discord_Media also respect user exclusions
+            if (name == "Youtube" || name == "Googlevideo" || name == "Discord_Media") {
                 print "--hostlist-exclude=" u_hosts_excl
                 print "--ipset-exclude=" u_ip_excl
                 seen_excl["--hostlist-exclude=" u_hosts_excl] = 1
@@ -1140,8 +1204,8 @@ ${ws_tail}
 
         if (ipset_mode == "any" && $0 ~ /^--ipset=.*ipset-all\.txt$/) next
 
-        # Ensure Youtube hostfakesplit has repeats=4 for rock-solid reliability on YouTube API
-        if (cur_name == "Youtube" && (yws_mode == "hostfakesplit" || yws_mode == "ws-hfs") && $0 ~ /^--lua-desync=hostfakesplit:/ && $0 !~ /repeats=/) {
+        # Ensure Youtube hostfakesplit has repeats=4 for rock-solid reliability on YouTube API (skip for custom blockcheck2)
+        if (is_bc2 == "0" && cur_name == "Youtube" && (yws_mode == "hostfakesplit" || yws_mode == "ws-hfs") && $0 ~ /^--lua-desync=hostfakesplit:/ && $0 !~ /repeats=/) {
             $0 = $0 ":repeats=4"
         }
 
@@ -1179,7 +1243,7 @@ ${ws_tail}
     }
     ' "$bat_file" > "$out_opt"
 
-    if [ ! -s "$out_opt" ]; then
+    if [ ! -s "$out_opt" ] || ! grep -q '^--name=' "$out_opt" 2>/dev/null; then
         [ "$quiet" = "0" ] && printf "${C_RED}[!] Ошибка конвертации %s${C_RESET}\n" "$strat_name"
         return 1
     fi
@@ -1222,6 +1286,7 @@ config main 'config'
 	option NFQWS2_ENABLE '1'
 	option DESYNC_MARK '0x40000000'
 	option DESYNC_MARK_POSTNAT '0x20000000'
+	# Keep literal TAB in FILTER_MARK so LuCI luci-app-zapret2 non-empty validation succeeds while nfqws2 trims whitespace
 	option FILTER_MARK '	'
 	option NFQWS2_PORTS_TCP '${ports_tcp}'
 	option NFQWS2_PORTS_UDP '${ports_udp}'
@@ -1234,7 +1299,7 @@ config main 'config'
 	option NFQWS2_OPT '
 EOF
         [ "$cur_dbg" = "1" ] && printf -- "--debug=@%s\n" "$Z2_DBG_LOG"
-        cat "$out_opt"
+        sed "s/'/'\\\\''/g" "$out_opt"
         printf "'\n"
     } > "$Z2_UCI"
 
@@ -1245,7 +1310,7 @@ EOF
 
     if is_zapret2_running; then
         ACTIVE_STRATEGY="$strat_name"
-        save_settings
+        [ "$quiet" = "0" ] && save_settings
         [ "$quiet" = "0" ] && printf "${C_GREEN}[OK] Стратегия '%s' сконвертирована и запущена!${C_RESET}\n" "$strat_name"
         return 0
     else
@@ -1464,12 +1529,36 @@ eval_one_strategy() {
 }
 
 extract_bat_globals() {
-    # Extracts --blob= and --lua-init= lines before --template=i from a .bat file
+    # Extracts --blob=, --lua-init=, and --ipcache-* lines before --template= from a .bat file
     awk '
         { gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]*\^[ \t]*$/, ""); sub(/[ \t]+$/, "") }
         /^--template=/ { exit }
-        /^--blob=/ || /^--lua-init=/ { print $0 }
+        /^--blob=/ || /^--lua-init=/ || /^--ipcache-/ { print $0 }
     ' "$1"
+}
+
+extract_bat_section() {
+    # $1 = section name (without quotes), $2 = bat file, $3 = omit_trailing_new (0|1)
+    awk -v t="--name=\"$1\"" -v omit="${3:-0}" '
+        BEGIN { i = 0; closed = 0 }
+        {
+            gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]*\^[ \t]*$/, ""); sub(/[ \t]+$/, "")
+            if ($0 == "") next
+            if (!i) {
+                if ($0 == t) { i = 1; print $0 " ^" }
+                next
+            }
+            if ($0 == "--new") {
+                if (!omit) print "--new ^"
+                closed = 1
+                exit
+            }
+            print $0 " ^"
+        }
+        END {
+            if (i && !closed && !omit) print "--new ^"
+        }
+    ' "$2"
 }
 
 extract_bat_domain_tls_desync() {
@@ -1511,7 +1600,7 @@ generate_hybrid_bat() {
     short_dc=$(printf "%s" "$dc_s" | sed 's/\.bat$//;s/^general //')
     short_web=$(printf "%s" "$web_s" | sed 's/\.bat$//;s/^general //')
 
-    # Deduplicate global --blob (by blob name) and --lua-init lines across all 3 winning strategies
+    # Deduplicate global --blob (by blob name), --lua-init, and --ipcache-* lines across all 3 winning strategies
     local globals_tmp="${CACHE_DIR}/hybrid_globals.tmp"
     {
         extract_bat_globals "$yt_f"
@@ -1526,15 +1615,18 @@ generate_hybrid_bat() {
             print $0 " ^"
             next
         }
-        /^--lua-init=/ {
+        /^--lua-init=/ || /^--ipcache-/ {
             if (seen_init[$0]++) next
             print $0 " ^"
         }
     ' > "$globals_tmp"
 
+    local dc_tls_desync
+    dc_tls_desync=$(extract_bat_domain_tls_desync "$dc_f")
+
     {
         printf "@echo off\n"
-        printf ":: Z2FLOW_HYBRID: YT=%s | DC=%s | CDN=%s\n" "$short_yt" "$short_dc" "$short_web"
+        printf ":: Z2FLOW_HYBRID: YT=%s | DC=%s+hyb_ttl4 | CDN=%s | GAME=quic_ttl3\n" "$short_yt" "$short_dc" "$short_web"
         printf 'start "zapret: hybrid" /min "%%BIN%%winws2.exe" %%YoutubeWSOptions%% ^\n'
         cat "$globals_tmp"
         cat <<'EOF'
@@ -1548,38 +1640,50 @@ generate_hybrid_bat() {
 %YoutubeWSProfile% ^
 EOF
         # 1. Domain Quic from WEB winner
-        awk -v t='--name="Domain Quic"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$web_f"
+        extract_bat_section "Domain Quic" "$web_f" 0
 
-        # 2. Discord Voice (prefer extended anti-5000ms RTP voice block if dc_f lacks payload=unknown) & Discord Media
-        local voice_src="$dc_f"
-        if ! grep -q "payload=unknown" "$dc_f" 2>/dev/null; then
-            if grep -q "payload=unknown" "$web_f" 2>/dev/null && grep -q 'name="Discord Voice"' "$web_f" 2>/dev/null; then
-                voice_src="$web_f"
-            elif [ -s "${sdir}/general (EXP).bat" ]; then
-                voice_src="${sdir}/general (EXP).bat"
-            fi
-        fi
-        awk -v t='--name="Discord Voice"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$voice_src"
-        awk -v t='--name="Discord Media"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$dc_f"
+        # 2. Proven low-loss Discord Voice (19294-19344,50000-65535, quic_4pda+ACTIVE_DISCORD+quic_google2 ip_ttl=4) & Discord Media
+        cat <<'EOF'
+--name="Discord Voice" ^
+--filter-udp=19294-19344,50000-65535 ^
+--out-range=-n4 ^
+--payload=all ^
+--lua-desync=fake:blob=quic_4pda:ip_ttl=4:repeats=4:payload=all ^
+--lua-desync=fake:blob=ACTIVE_DISCORD:ip_ttl=4:repeats=4:payload=all ^
+--lua-desync=fake:blob=quic_google2:ip_ttl=4:repeats=2:payload=all ^
+--new ^
+EOF
+        extract_bat_section "Discord Media" "$dc_f" 0
 
         # 3. Googlevideo (if present) & Youtube from YOUTUBE winner
-        awk -v t='--name="Googlevideo"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$yt_f"
-        awk -v t='--name="Youtube"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$yt_f"
+        extract_bat_section "Googlevideo" "$yt_f" 0
+        extract_bat_section "Youtube" "$yt_f" 0
 
-        # 4. Dedicated Discord TLS (Web + CDN + Attachments) from DISCORD winner's Domain TLS desync
-        printf -- '--name="Discord TLS" ^\n'
-        printf -- '--filter-tcp=80,443 ^\n'
-        printf -- '--hostlist-domains=discord.com,discordapp.com,discordapp.net,discord.gg,discord.media,discord.new,discord.gift,discordstatus.com,discord-attachments-uploads-prd.storage.googleapis.com ^\n'
-        printf -- '--import=h ^\n'
-        extract_bat_domain_tls_desync "$dc_f"
-        printf -- '--new ^\n'
+        # 4. Dedicated Discord TLS (Web + CDN + Gateway + Updates + Status + Attachments)
+        if [ -n "$dc_tls_desync" ]; then
+            printf -- '--name="Discord TLS" ^\n'
+            printf -- '--filter-tcp=80,443 ^\n'
+            printf -- '--hostlist-domains=discord.com,discordapp.com,discordapp.net,discord.gg,discord.media,discord.new,discord.gift,discordstatus.com,gateway.discord.gg,updates.discord.com,status.discord.com,discord-attachments-uploads-prd.storage.googleapis.com ^\n'
+            printf -- '--import=h ^\n'
+            printf "%s\n" "$dc_tls_desync"
+            printf -- '--new ^\n'
+        fi
 
-        # 5. Domain TLS, IP Quic, IP TLS, GameFilter TCP, GameFilter UDP from WEB/CDN winner
-        awk -v t='--name="Domain TLS"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$web_f"
-        awk -v t='--name="IP Quic"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$web_f"
-        awk -v t='--name="IP TLS"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$web_f"
-        awk -v t='--name="GameFilter TCP"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){print "--new ^";exit}print $0 " ^"}' "$web_f"
-        awk -v t='--name="GameFilter UDP"' 'BEGIN{i=0}{gsub(/\r/,"");sub(/^[ \t]+/,"");sub(/[ \t]*\^[ \t]*$/,"");sub(/[ \t]+$/,"");if($0=="")next;if(!i){if($0==t){i=1;print $0 " ^"}next}if($0=="--new"){exit}print $0 " ^"}' "$web_f" | sed '$ s/ \^$//'
+        # 5. Domain TLS, IP Quic, IP TLS, GameFilter TCP from WEB/CDN winner + clean GameFilter UDP (quic_ttl3)
+        extract_bat_section "Domain TLS" "$web_f" 0
+        extract_bat_section "IP Quic" "$web_f" 0
+        extract_bat_section "IP TLS" "$web_f" 0
+        extract_bat_section "GameFilter TCP" "$web_f" 0
+        cat <<'EOF'
+--name="GameFilter UDP" ^
+--filter-udp=%GameFilterUDP% ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=i ^
+--out-range=-n4 ^
+--payload=all ^
+--lua-desync=fake:blob=quic_4pda:ip_ttl=3:repeats=4:payload=all ^
+--lua-desync=fake:blob=ACTIVE_GAME:ip_ttl=3:repeats=4:payload=all
+EOF
     } > "$out_f"
 
     rm -f "$globals_tmp"
@@ -1893,7 +1997,7 @@ menu_hybrid_builder() {
             sort -nr "$results_file" > "$sorted_file"
             ;;
         3)
-            if [ ! -s "$sorted_file" ]; then
+            if [ ! -s "$sorted_file" ] || ! awk -F'|' 'NF>=11 && $5!="CRASH"{found=1;exit} END{exit(found?0:1)}' "$sorted_file" 2>/dev/null; then
                 rm -f "$saved_uci"
                 return
             fi
@@ -1924,7 +2028,7 @@ bc2_cleanup() {
     rm -f /tmp/z2bc_run.sh /tmp/z2bc_cands_*.txt /tmp/z2bc_out_*.log /tmp/z2bc_verify.txt 2>/dev/null || true
     rm -rf /opt/zapret2/blockcheck2.d/z2flow_deep 2>/dev/null || true
     local t
-    for t in $(nft list tables 2>/dev/null | awk '$2=="inet" && $3 ~ /blockcheck|zapret2_block/ {print $3}'); do
+    for t in $(nft list tables 2>/dev/null | awk '$2=="inet" && $3 ~ /blockcheck|zapret2_block|ztest|zapret_test/ {print $3}'); do
         nft delete table inet "$t" >/dev/null 2>&1 || true
     done
 }
@@ -1944,7 +2048,7 @@ bc2_prepare_wrapper() {
     fi
     sed \
         -e 's|^ZAPRET_BASE=.*|ZAPRET_BASE=/opt/zapret2|' \
-        -e 's|^DESYNC_MARK=0x10000000|DESYNC_MARK=0x40000000|' \
+        -e 's|^DESYNC_MARK=.*|DESYNC_MARK=0x40000000|' \
         -e "s|--lua-init=@\"\$ZAPRET_BASE/lua/zapret-antidpi.lua\" \"\$@\"|--lua-init=@\"\$ZAPRET_BASE/lua/zapret-antidpi.lua\" ${blob_inject}\"\$@\"|" \
         "$BC2_BIN" > /tmp/z2bc_run.sh
     chmod +x /tmp/z2bc_run.sh 2>/dev/null || true
@@ -1967,7 +2071,7 @@ bc2_write_candidates() {
 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_ts=-600000:ip_id=zero:repeats=4 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero
 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=6 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero
 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_ttl=4:ip_id=zero:repeats=6 --lua-desync=multisplit:pos=1,midsld:ip_id=zero
---payload=tls_client_hello --lua-desync=wssize:wsize=1:scale=6 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero
+--payload=all --lua-desync=wssize:wsize=1:scale=6 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld:ip_id=zero
 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld:seqovl=1
 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld
 EOF
@@ -2054,7 +2158,7 @@ EOF
 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_seq=-10000:tcp_ack=-66000:repeats=6 --lua-desync=multidisorder:pos=1,midsld
 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_ttl=4:repeats=6 --lua-desync=multidisorder:pos=1
 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:ip_ttl=5:repeats=6 --lua-desync=multidisorder:pos=1,midsld
---payload=tls_client_hello --lua-desync=wssize:wsize=1:scale=6 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero
+--payload=all --lua-desync=wssize:wsize=1:scale=6 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld:ip_id=zero
 --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld:seqovl=1
 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld
 --payload=tls_client_hello --lua-desync=multisplit:pos=1
@@ -2109,18 +2213,18 @@ bc2_run_group() {
             [ -f "/opt/zapret2/blockcheck2.d/standard/$f" ] && \
                 ln -s "/opt/zapret2/blockcheck2.d/standard/$f" "/opt/zapret2/blockcheck2.d/z2flow_deep/$f"
         done
-        TEST=z2flow_deep BATCH=1 DOMAINS="$doms" IPVS=4 \
+        TEST=z2flow_deep BATCH=1 DESYNC_MARK=0x40000000 DOMAINS="$doms" IPVS=4 \
             ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=0 ENABLE_HTTP3=0 \
             SCANLEVEL=veryquick REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=2 CURL_HTTPS_GET=1 \
             MIN_TTL=2 MAX_TTL=5 MAX_AUTOTTL_DELTA=0 \
             FOOLINGS46_TCP="tcp_ts=-600000 tcp_seq=-10000 tcp_ack=-66000:tcp_ts_up" \
-            sh /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
+            /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
         rm -rf /opt/zapret2/blockcheck2.d/z2flow_deep
     else
-        TEST=custom LIST_HTTPS_TLS12="$cands" BATCH=1 DOMAINS="$doms" IPVS=4 \
+        TEST=custom LIST_HTTPS_TLS12="$cands" BATCH=1 DESYNC_MARK=0x40000000 DOMAINS="$doms" IPVS=4 \
             ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=0 ENABLE_HTTP3=0 \
             SCANLEVEL=force REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=2 CURL_HTTPS_GET=1 \
-            sh /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
+            /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
     fi
 }
 
@@ -2343,7 +2447,7 @@ bc2_emit_flags_as_bat() {
     # Splits a blockcheck2 flag string into bat lines (skipping --lua-init= which goes in header)
     printf "%s\n" "$1" | awk '{
         for (i = 1; i <= NF; i++) {
-            if ($i ~ /^--lua-init=/) continue
+            if ($i ~ /^--lua-init=/ || $i ~ /^--blob=/) continue
             print $i " ^"
         }
     }'
@@ -2359,9 +2463,9 @@ bc2_write_bat() {
     local has_blobs=0
     [ -f "${Z2_LUA}/flowseal-blobs.lua" ] && has_blobs=1
 
-    # Extract any --lua-init= flags from winning blockcheck2 strategies into global header
+    # Hoist any --lua-init= or --blob= flags from winning blockcheck2 strategies into global header
     local extra_inits
-    extra_inits=$(printf "%s\n%s\n%s\n%s\n" "$yt_s" "$dc_s" "$cdn_s" "$gtcp_s" | tr ' ' '\n' | awk '/^--lua-init=/ && !seen[$0]++ { print $0 " ^" }')
+    extra_inits=$(printf "%s\n%s\n%s\n%s\n" "$yt_s" "$dc_s" "$cdn_s" "$gtcp_s" | tr ' ' '\n' | awk '(/^--lua-init=/ || /^--blob=/) && !seen[$0]++ { print $0 " ^" }')
 
     {
         printf "@echo off\n"
@@ -2380,6 +2484,15 @@ bc2_write_bat() {
 --template=h ^
 --hostlist-exclude="${USER_HOSTS_EXCL_FILE}" ^
 --import=i ^
+--new ^
+--name="Youtube Quic Drop" ^
+--filter-udp=443 ^
+--filter-l7=quic ^
+--hostlist-domains=youtube.com,googlevideo.com,ytimg.com,ggpht.com,youtu.be,youtubei.googleapis.com,youtube-nocookie.com,youtubekids.com,youtube.googleapis.com,wide-youtube.l.google.com,youtube-ui.l.google.com,yt-video-upload.l.google.com,jnn-pa.googleapis.com ^
+--hostlist-exclude="${USER_HOSTS_EXCL_FILE}" ^
+--ipset-exclude="${USER_IP_EXCL_FILE}" ^
+--payload=quic_initial ^
+--lua-desync=drop ^
 --new ^
 --name="Googlevideo" ^
 --filter-tcp=443 ^
@@ -2548,8 +2661,9 @@ bc2_verify_all_domains() {
             printf "%-48s | ${C_RED} FAIL ${C_RESET} | таймаут\n" "$label"
         fi
     done
+    local sip sp
     for entry in "Discord Voice STUN (Cloudflare :3478)|162.159.207.0|3478" "Discord Voice STUN (Google :19302)|74.125.250.129|19302"; do
-        label="${entry%%|*}"; rest="${entry#*|}"; local sip="${rest%%|*}" sp="${rest#*|}"
+        label="${entry%%|*}"; rest="${entry#*|}"; sip="${rest%%|*}"; sp="${rest#*|}"
         dc_tot=$((dc_tot + 1))
         if bc2_check_single_stun "$sip" "$sp"; then
             dc_ok=$((dc_ok + 1))
@@ -2631,8 +2745,9 @@ run_blockcheck2_builder() {
     is_zapret2_running && was_running=1
     [ -f "$Z2_UCI" ] && cp -f "$Z2_UCI" "$saved_uci"
 
-    # Guarantee restoration on Ctrl+C / TERM
-    trap 'echo ""; printf "${C_YELLOW}[!] Прервано — восстанавливаю предыдущую стратегию...${C_RESET}\n"; bc2_cleanup; GAME_FILTER_MODE="$saved_gf"; IPSET_MODE="$saved_ip"; ACTIVE_STRATEGY="$saved_strat"; save_settings; restore_zapret2_uci "$saved_uci" "$was_running"; trap - INT TERM; return 1' INT TERM
+    # Guarantee restoration on Ctrl+C / TERM (use global flag so BusyBox ash unwinds cleanly across nested calls)
+    _BC2_ABORTED=0
+    trap '_BC2_ABORTED=1; echo ""; printf "${C_YELLOW}[!] Прервано — восстанавливаю предыдущую стратегию...${C_RESET}\n"; bc2_cleanup; GAME_FILTER_MODE="$saved_gf"; IPSET_MODE="$saved_ip"; ACTIVE_STRATEGY="$saved_strat"; save_settings; restore_zapret2_uci "$saved_uci" "$was_running"; trap - INT TERM' INT TERM
 
     printf "${C_BOLD}${C_CYAN}=== [ЭКСПЕРИМЕНТАЛЬНО] СОЗДАНИЕ СТРАТЕГИИ ЧЕРЕЗ BLOCKCHECK2 (%s) ===${C_RESET}\n" "$mode"
     printf "${C_GRAY}Текущая стратегия (%s) сохранена во временный бэкап и восстановится при отмене.${C_RESET}\n\n" "${saved_strat:-нет}"
@@ -2663,6 +2778,7 @@ run_blockcheck2_builder() {
     # Stage 1: YouTube via blockcheck2
     printf "${C_CYAN}[1/5] Прогон blockcheck2 для YouTube (%s)...${C_RESET}\n" "$yt_doms"
     bc2_run_group "youtube" "$mode" "$yt_doms" "/tmp/z2bc_out_youtube.log"
+    [ "$_BC2_ABORTED" = "1" ] && return 1
     local yt_res yt_cov yt_win
     yt_res=$(bc2_extract_winner "/tmp/z2bc_out_youtube.log" "youtube" "$fb_yt")
     yt_cov="${yt_res%%|*}"; yt_win="${yt_res#*|}"
@@ -2671,6 +2787,7 @@ run_blockcheck2_builder() {
     # Stage 2: Discord TCP via blockcheck2
     printf "\n${C_CYAN}[2/5] Прогон blockcheck2 для Discord (%s)...${C_RESET}\n" "$dc_doms"
     bc2_run_group "discord" "$mode" "$dc_doms" "/tmp/z2bc_out_discord.log"
+    [ "$_BC2_ABORTED" = "1" ] && return 1
     local dc_res dc_cov dc_win
     dc_res=$(bc2_extract_winner "/tmp/z2bc_out_discord.log" "discord" "$fb_dc")
     dc_cov="${dc_res%%|*}"; dc_win="${dc_res#*|}"
@@ -2679,6 +2796,7 @@ run_blockcheck2_builder() {
     # Stage 3: CDN & Sites via blockcheck2
     printf "\n${C_CYAN}[3/5] Прогон blockcheck2 для CDN и сайтов (%s)...${C_RESET}\n" "$cdn_doms"
     bc2_run_group "cdn" "$mode" "$cdn_doms" "/tmp/z2bc_out_cdn.log"
+    [ "$_BC2_ABORTED" = "1" ] && return 1
     local cdn_res cdn_cov cdn_win
     cdn_res=$(bc2_extract_winner "/tmp/z2bc_out_cdn.log" "cdn" "$fb_cdn")
     cdn_cov="${cdn_res%%|*}"; cdn_win="${cdn_res#*|}"
@@ -2687,6 +2805,7 @@ run_blockcheck2_builder() {
     # Stage 4: Games (GameFilter TCP) via blockcheck2
     printf "\n${C_CYAN}[4/5] Прогон blockcheck2 для Игр / EU-узлов (GameFilter TCP)...${C_RESET}\n"
     bc2_run_group "games" "$mode" "$game_doms" "/tmp/z2bc_out_games.log"
+    [ "$_BC2_ABORTED" = "1" ] && return 1
     local game_res game_cov game_win
     game_res=$(bc2_extract_winner "/tmp/z2bc_out_games.log" "games" "$fb_game")
     game_cov="${game_res%%|*}"; game_win="${game_res#*|}"
@@ -2827,7 +2946,7 @@ run_blockcheck2_target() {
     fi
 
     local no_scheme after_host target_uri=""
-    no_scheme=$(printf "%s" "$raw_target" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's|^https\?://||')
+    no_scheme=$(printf "%s" "$raw_target" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's|^[Hh][Tt][Tt][Pp][Ss]://||' -e 's|^[Hh][Tt][Tt][Pp]://||')
     case "$no_scheme" in
         */*)
             after_host="/${no_scheme#*/}"
@@ -2876,7 +2995,8 @@ run_blockcheck2_target() {
     is_zapret2_running && was_running=1
     [ -f "$Z2_UCI" ] && cp -f "$Z2_UCI" "$saved_uci"
 
-    trap 'echo ""; printf "${C_YELLOW}[!] Прервано — восстанавливаю zapret2...${C_RESET}\n"; bc2_cleanup; ACTIVE_STRATEGY="$saved_strat"; save_settings; restore_zapret2_uci "$saved_uci" "$was_running"; trap - INT TERM; return 1' INT TERM
+    _BC2_ABORTED=0
+    trap '_BC2_ABORTED=1; echo ""; printf "${C_YELLOW}[!] Прервано — восстанавливаю zapret2...${C_RESET}\n"; bc2_cleanup; ACTIVE_STRATEGY="$saved_strat"; save_settings; restore_zapret2_uci "$saved_uci" "$was_running"; trap - INT TERM' INT TERM
 
     [ -x /etc/init.d/zapret2 ] && /etc/init.d/zapret2 stop >/dev/null 2>&1 || true
     sleep 1
@@ -2918,34 +3038,35 @@ run_blockcheck2_target() {
                 ln -s "/opt/zapret2/blockcheck2.d/standard/$f" "/opt/zapret2/blockcheck2.d/z2flow_deep/$f"
         done
         if [ "$is_http" = "1" ]; then
-            TEST=z2flow_deep BATCH=1 DOMAINS="$bc2_dom" IPVS=4 HTTP_PORT="$PROBE_PORT" \
+            TEST=z2flow_deep BATCH=1 DESYNC_MARK=0x40000000 DOMAINS="$bc2_dom" IPVS=4 HTTP_PORT="$PROBE_PORT" \
                 ENABLE_HTTP=1 ENABLE_HTTPS_TLS12=0 ENABLE_HTTPS_TLS13=0 ENABLE_HTTP3=0 \
                 SCANLEVEL=veryquick REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=3 \
                 MIN_TTL=2 MAX_TTL=5 MAX_AUTOTTL_DELTA=0 \
                 FOOLINGS46_TCP="tcp_ts=-600000 tcp_seq=-10000 tcp_ack=-66000:tcp_ts_up" \
-                sh /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
+                /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
         else
-            TEST=z2flow_deep BATCH=1 DOMAINS="$bc2_dom" IPVS=4 HTTPS_PORT="$PROBE_PORT" CURL_OPT="$curl_opt_val" \
+            TEST=z2flow_deep BATCH=1 DESYNC_MARK=0x40000000 DOMAINS="$bc2_dom" IPVS=4 HTTPS_PORT="$PROBE_PORT" CURL_OPT="$curl_opt_val" \
                 ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=0 ENABLE_HTTP3=0 \
                 SCANLEVEL=veryquick REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=3 CURL_HTTPS_GET=1 \
                 MIN_TTL=2 MAX_TTL=5 MAX_AUTOTTL_DELTA=0 \
                 FOOLINGS46_TCP="tcp_ts=-600000 tcp_seq=-10000 tcp_ack=-66000:tcp_ts_up" \
-                sh /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
+                /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
         fi
     else
         if [ "$is_http" = "1" ]; then
-            TEST=custom LIST_HTTP="$cands" BATCH=1 DOMAINS="$bc2_dom" IPVS=4 HTTP_PORT="$PROBE_PORT" \
+            TEST=custom LIST_HTTP="$cands" BATCH=1 DESYNC_MARK=0x40000000 DOMAINS="$bc2_dom" IPVS=4 HTTP_PORT="$PROBE_PORT" \
                 ENABLE_HTTP=1 ENABLE_HTTPS_TLS12=0 ENABLE_HTTPS_TLS13=0 ENABLE_HTTP3=0 \
                 SCANLEVEL=standard REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=3 \
-                sh /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
+                /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
         else
-            TEST=custom LIST_HTTPS_TLS12="$cands" BATCH=1 DOMAINS="$bc2_dom" IPVS=4 HTTPS_PORT="$PROBE_PORT" CURL_OPT="$curl_opt_val" \
+            TEST=custom LIST_HTTPS_TLS12="$cands" BATCH=1 DESYNC_MARK=0x40000000 DOMAINS="$bc2_dom" IPVS=4 HTTPS_PORT="$PROBE_PORT" CURL_OPT="$curl_opt_val" \
                 ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=1 ENABLE_HTTPS_TLS13=0 ENABLE_HTTP3=0 \
                 SCANLEVEL=standard REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=3 CURL_HTTPS_GET=1 \
-                sh /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
+                /tmp/z2bc_run.sh > "$out_log" 2>&1 || true
         fi
     fi
 
+    [ "$_BC2_ABORTED" = "1" ] && return 1
     bc2_parse_target_summary "$out_log" "$wins_file"
 
     # Auto-retry with TLS 1.3 if TLS 1.2 found nothing and direct failed
@@ -2954,18 +3075,19 @@ run_blockcheck2_target() {
         proto_label="HTTPS TLS 1.3 :${PROBE_PORT}"
         local out_log13="/tmp/z2bc_out_target13.log"
         if [ "$mode" = "deep" ]; then
-            TEST=z2flow_deep BATCH=1 DOMAINS="$bc2_dom" IPVS=4 HTTPS_PORT="$PROBE_PORT" CURL_OPT="$curl_opt_val" \
+            TEST=z2flow_deep BATCH=1 DESYNC_MARK=0x40000000 DOMAINS="$bc2_dom" IPVS=4 HTTPS_PORT="$PROBE_PORT" CURL_OPT="$curl_opt_val" \
                 ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=0 ENABLE_HTTPS_TLS13=1 ENABLE_HTTP3=0 \
                 SCANLEVEL=veryquick REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=3 CURL_HTTPS_GET=1 \
                 MIN_TTL=2 MAX_TTL=5 MAX_AUTOTTL_DELTA=0 \
                 FOOLINGS46_TCP="tcp_ts=-600000 tcp_seq=-10000 tcp_ack=-66000:tcp_ts_up" \
-                sh /tmp/z2bc_run.sh > "$out_log13" 2>&1 || true
+                /tmp/z2bc_run.sh > "$out_log13" 2>&1 || true
         else
-            TEST=custom LIST_HTTPS_TLS13="$cands" BATCH=1 DOMAINS="$bc2_dom" IPVS=4 HTTPS_PORT="$PROBE_PORT" CURL_OPT="$curl_opt_val" \
+            TEST=custom LIST_HTTPS_TLS13="$cands" BATCH=1 DESYNC_MARK=0x40000000 DOMAINS="$bc2_dom" IPVS=4 HTTPS_PORT="$PROBE_PORT" CURL_OPT="$curl_opt_val" \
                 ENABLE_HTTP=0 ENABLE_HTTPS_TLS12=0 ENABLE_HTTPS_TLS13=1 ENABLE_HTTP3=0 \
                 SCANLEVEL=standard REPEATS=1 SKIP_IPBLOCK=1 SKIP_DNSCHECK=1 CURL_MAX_TIME=3 CURL_HTTPS_GET=1 \
-                sh /tmp/z2bc_run.sh > "$out_log13" 2>&1 || true
+                /tmp/z2bc_run.sh > "$out_log13" 2>&1 || true
         fi
+        [ "$_BC2_ABORTED" = "1" ] && return 1
         bc2_parse_target_summary "$out_log13" "$wins_file"
     fi
 
@@ -3263,45 +3385,61 @@ run_google_check() {
 # ==============================================================================
 parse_user_entry() {
     # Sets U_TYPE ("ip" or "domain") and U_VAL (normalized IP/CIDR or domain)
-    local raw="$1" clean
+    local raw="$1" clean host_part
     U_TYPE=""; U_VAL=""
-    clean=$(printf "%s" "$raw" | tr 'A-Z' 'a-z' | sed -e 's|^https\?://||' -e 's|[[:space:]]||g')
+    clean=$(printf "%s" "$raw" | tr 'A-Z' 'a-z' | sed -e 's|[[:space:]]||g' -e 's|^https://||' -e 's|^http://||' -e 's|[?#].*$||')
     [ -z "$clean" ] && return 1
+    case "$clean" in -*) return 1 ;; esac
 
-    # Check IPv4 or IPv4/CIDR (strip :port if user typed 1.2.3.4:443)
-    case "$clean" in
-        [0-9]*.[0-9]*.[0-9]*.[0-9]*/*)
-            clean="${clean%%/*}/${clean#*/}"
-            clean=$(printf "%s" "$clean" | sed 's|/\([0-9]*\).*|/\1|')
-            if printf "%s" "$clean" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$'; then
-                U_TYPE="ip"; U_VAL="$clean"; return 0
-            fi
-            ;;
-        [0-9]*.[0-9]*.[0-9]*.[0-9]*)
-            clean="${clean%%/*}"
-            clean="${clean%%:*}"
-            if printf "%s" "$clean" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
-                U_TYPE="ip"; U_VAL="${clean}/32"; return 0
-            fi
-            ;;
-    esac
+    # Strictly check IPv4/CIDR first (e.g. 1.2.3.0/24), validating octets 0..255 and prefix 0..32
+    if printf "%s" "$clean" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$'; then
+        if printf "%s" "$clean" | awk '
+            {
+                split($0, a, "/")
+                if (a[2]+0 < 0 || a[2]+0 > 32) exit 1
+                split(a[1], o, ".")
+                for (i=1; i<=4; i++) if (o[i]+0 < 0 || o[i]+0 > 255) exit 1
+                exit 0
+            }
+        '; then
+            U_TYPE="ip"; U_VAL="$clean"; return 0
+        fi
+        return 1
+    fi
 
-    clean=$(printf "%s" "$clean" | sed -e 's|/.*$||' -e 's|:.*$||' -e 's|^www\.||' -e 's|^\.||')
-    if [ -n "$clean" ] && [ "$clean" != "domain.example.abc" ]; then
-        U_TYPE="domain"; U_VAL="$clean"; return 0
+    # Strip path & port (e.g. 1.2.3.4:443/path -> 1.2.3.4, site.com:443/path -> site.com)
+    host_part=$(printf "%s" "$clean" | sed -e 's|/.*$||' -e 's|:.*$||')
+    if printf "%s" "$host_part" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+        if printf "%s" "$host_part" | awk '
+            {
+                split($0, o, ".")
+                for (i=1; i<=4; i++) if (o[i]+0 < 0 || o[i]+0 > 255) exit 1
+                exit 0
+            }
+        '; then
+            U_TYPE="ip"; U_VAL="${host_part}/32"; return 0
+        fi
+        return 1
+    fi
+
+    host_part=$(printf "%s" "$host_part" | sed -e 's|^www\.||' -e 's|^\.||')
+    if [ -n "$host_part" ] && [ "$host_part" != "domain.example.abc" ] && \
+       printf "%s" "$host_part" | grep -qE '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$'; then
+        U_TYPE="domain"; U_VAL="$host_part"; return 0
     fi
     return 1
 }
 
 remove_exact_from_list() {
-    # $1 = file, $2 = val
-    # Also matches bare IP without /32 if /32 is passed; leaves empty file clean when last entry is removed
+    # $1 = file, $2 = val (safe awk rewrite, immune to leading '-' or grep errors)
     local file="$1" val="$2" bare="${2%/32}"
     [ -f "$file" ] || return 1
-    if grep -Fx "$val" "$file" >/dev/null 2>&1 || grep -Fx "$bare" "$file" >/dev/null 2>&1; then
-        grep -Fxv "$val" "$file" | grep -Fxv "$bare" > "${file}.tmp" 2>/dev/null || : > "${file}.tmp"
-        mv -f "${file}.tmp" "$file"
-        return 0
+    if grep -Fx -- "$val" "$file" >/dev/null 2>&1 || grep -Fx -- "$bare" "$file" >/dev/null 2>&1; then
+        if awk -v v="$val" -v b="$bare" '$0 != v && $0 != b { print }' "$file" > "${file}.tmp"; then
+            mv -f "${file}.tmp" "$file"
+            return 0
+        fi
+        rm -f "${file}.tmp"
     fi
     return 1
 }
@@ -3312,7 +3450,7 @@ check_builtin_exclude_hit() {
     [ -f "$ex_file" ] || return 1
     local cur="$dom"
     while [ -n "$cur" ]; do
-        if grep -Fx "$cur" "$ex_file" >/dev/null 2>&1; then
+        if grep -Fx -- "$cur" "$ex_file" >/dev/null 2>&1; then
             echo "$cur"
             return 0
         fi
@@ -3336,7 +3474,7 @@ add_to_user_bypass() {
         if remove_exact_from_list "$USER_IP_EXCL_FILE" "$U_VAL"; then
             printf "${C_YELLOW}[!] Конфликт решён: %s был в ваших ИСКЛЮЧЕНИЯХ — автоматически удалён оттуда.${C_RESET}\n" "$U_VAL"
         fi
-        if ! grep -Fx "$U_VAL" "$USER_IP_FILE" >/dev/null 2>&1; then
+        if ! grep -Fx -- "$U_VAL" "$USER_IP_FILE" >/dev/null 2>&1; then
             printf "%s\n" "$U_VAL" >> "$USER_IP_FILE"
         fi
         silent_reapply_zapret2
@@ -3351,7 +3489,7 @@ add_to_user_bypass() {
             printf "${C_CYAN}[i] Заметка: '%s' попадал под общее исключение ('%s'), но включён приоритетный профиль User_Bypass — обход для него БУДЕТ работать!${C_RESET}\n" \
                 "$U_VAL" "$builtin_hit"
         fi
-        if ! grep -Fx "$U_VAL" "$USER_HOSTS_FILE" >/dev/null 2>&1; then
+        if ! grep -Fx -- "$U_VAL" "$USER_HOSTS_FILE" >/dev/null 2>&1; then
             printf "%s\n" "$U_VAL" >> "$USER_HOSTS_FILE"
         fi
         silent_reapply_zapret2
@@ -3371,7 +3509,7 @@ add_to_user_exclude() {
         if remove_exact_from_list "$USER_IP_FILE" "$U_VAL"; then
             printf "${C_YELLOW}[!] Конфликт решён: %s был в вашем списке ОБХОДА — автоматически удалён из обхода.${C_RESET}\n" "$U_VAL"
         fi
-        if ! grep -Fx "$U_VAL" "$USER_IP_EXCL_FILE" >/dev/null 2>&1; then
+        if ! grep -Fx -- "$U_VAL" "$USER_IP_EXCL_FILE" >/dev/null 2>&1; then
             printf "%s\n" "$U_VAL" >> "$USER_IP_EXCL_FILE"
         fi
         silent_reapply_zapret2
@@ -3380,7 +3518,7 @@ add_to_user_exclude() {
         if remove_exact_from_list "$USER_HOSTS_FILE" "$U_VAL"; then
             printf "${C_YELLOW}[!] Конфликт решён: '%s' был в вашем списке ОБХОДА — автоматически удалён из обхода.${C_RESET}\n" "$U_VAL"
         fi
-        if ! grep -Fx "$U_VAL" "$USER_HOSTS_EXCL_FILE" >/dev/null 2>&1; then
+        if ! grep -Fx -- "$U_VAL" "$USER_HOSTS_EXCL_FILE" >/dev/null 2>&1; then
             printf "%s\n" "$U_VAL" >> "$USER_HOSTS_EXCL_FILE"
         fi
         silent_reapply_zapret2
@@ -3392,21 +3530,26 @@ remove_from_user_mode() {
     # $1 = mode ("bypass" or "exclude"), $2 = raw input
     ensure_user_lists
     parse_user_entry "$2" || return 1
+    local removed=0
     if [ "$1" = "bypass" ]; then
         if [ "$U_TYPE" = "ip" ]; then
-            remove_exact_from_list "$USER_IP_FILE" "$U_VAL" || true
+            remove_exact_from_list "$USER_IP_FILE" "$U_VAL" && removed=1
         else
-            remove_exact_from_list "$USER_HOSTS_FILE" "$U_VAL" || true
+            remove_exact_from_list "$USER_HOSTS_FILE" "$U_VAL" && removed=1
         fi
     else
         if [ "$U_TYPE" = "ip" ]; then
-            remove_exact_from_list "$USER_IP_EXCL_FILE" "$U_VAL" || true
+            remove_exact_from_list "$USER_IP_EXCL_FILE" "$U_VAL" && removed=1
         else
-            remove_exact_from_list "$USER_HOSTS_EXCL_FILE" "$U_VAL" || true
+            remove_exact_from_list "$USER_HOSTS_EXCL_FILE" "$U_VAL" && removed=1
         fi
     fi
-    silent_reapply_zapret2
-    printf "${C_YELLOW}[-] Удалено: %s${C_RESET}\n" "$U_VAL"
+    if [ "$removed" = "1" ]; then
+        silent_reapply_zapret2
+        printf "${C_YELLOW}[-] Удалено: %s${C_RESET}\n" "$U_VAL"
+    else
+        printf "${C_GRAY}[i] Запись '%s' не найдена в списке.${C_RESET}\n" "$U_VAL"
+    fi
 }
 
 print_combined_user_entries() {
@@ -3523,13 +3666,14 @@ menu_user_domains() {
 # TARGET PROBE: COMPARE DIRECT vs NORMAL STRATEGY vs GAME STRATEGY
 # ==============================================================================
 parse_target_host_port() {
-    local raw="$1" clean
+    local raw="$1" lower clean
+    lower=$(printf "%s" "$raw" | tr 'A-Z' 'a-z' | sed -e 's|[[:space:]]||g')
     PROBE_SCHEME="https"
-    case "$raw" in
+    case "$lower" in
         http://*)  PROBE_SCHEME="http" ;;
         https://*) PROBE_SCHEME="https" ;;
     esac
-    clean=$(printf "%s" "$raw" | sed -e 's|^https\?://||' -e 's|/.*$||' -e 's|[[:space:]]||g')
+    clean=$(printf "%s" "$lower" | sed -e 's|^https://||' -e 's|^http://||' -e 's|[/?#].*$||')
     case "$clean" in
         *:*)
             PROBE_HOST="${clean%%:*}"
@@ -3543,7 +3687,6 @@ parse_target_host_port() {
     case "$PROBE_PORT" in
         ''|*[!0-9]*) PROBE_PORT="443" ;;
     esac
-    PROBE_HOST=$(printf "%s" "$PROBE_HOST" | tr 'A-Z' 'a-z')
     if printf "%s" "$PROBE_HOST" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
         PROBE_IS_IP="1"
         PROBE_IP="$PROBE_HOST"
@@ -3654,18 +3797,11 @@ run_probe_target() {
     local saved_uci="${CACHE_DIR}/pre_probe_z2.uci"
     local saved_gf="$GAME_FILTER_MODE"
     local saved_ip="$IPSET_MODE"
-    local saved_gudp="${GAME_UDP_STRATEGY:-stun_d2}"
+    local saved_gudp="${GAME_UDP_STRATEGY:-flowseal}"
     local saved_strat="$ACTIVE_STRATEGY"
     local was_running=0
     is_zapret2_running && was_running=1
     [ -f "$Z2_UCI" ] && cp -f "$Z2_UCI" "$saved_uci"
-
-    local sdir
-    sdir=$(strat_dir)
-    if [ -z "$ACTIVE_STRATEGY" ] || [ ! -s "${sdir}/${ACTIVE_STRATEGY}" ]; then
-        ensure_assets_present >/dev/null 2>&1 || true
-        ACTIVE_STRATEGY="general (EXP).bat"
-    fi
 
     printf "Режим проверки                   | TCP   | HTTP/TLS  | Размер   | Время\n"
     printf -- "---------------------------------+-------+-----------+----------+---------\n"
@@ -3680,6 +3816,13 @@ run_probe_target() {
     local g_ok="0" g_tcp="SKIP" g_http="SKIP" g_bytes="0" g_ms="0"
 
     if is_zapret2_installed; then
+        local sdir
+        sdir=$(strat_dir)
+        if [ -z "$ACTIVE_STRATEGY" ] || [ ! -s "${sdir}/${ACTIVE_STRATEGY}" ]; then
+            ensure_assets_present >/dev/null 2>&1 || true
+            ACTIVE_STRATEGY="general (EXP).bat"
+        fi
+
         GAME_FILTER_MODE="disabled"
         IPSET_MODE="any"
         convert_and_apply_bat "$ACTIVE_STRATEGY" 1 >/dev/null 2>&1 || true
@@ -3688,12 +3831,12 @@ run_probe_target() {
         printf "2. Обычная (GameFilter=disabled) | %-5s | %-9s | %7sB | %4s мс\n" "$n_tcp" "$n_http" "$n_bytes" "$n_ms"
 
         GAME_FILTER_MODE="all"
-        GAME_UDP_STRATEGY="stun_d2"
+        GAME_UDP_STRATEGY="quic_ttl3"
         IPSET_MODE="any"
         convert_and_apply_bat "$ACTIVE_STRATEGY" 1 >/dev/null 2>&1 || true
         probe_once
         g_ok="$P_OK"; g_tcp="$P_TCP"; g_http="$P_HTTP"; g_bytes="$P_BYTES"; g_ms="$P_MS"
-        printf "3. Игровая (GameFilter=all+stun) | %-5s | %-9s | %7sB | %4s мс\n" "$g_tcp" "$g_http" "$g_bytes" "$g_ms"
+        printf "3. Игровая (GameFilter=all+quic) | %-5s | %-9s | %7sB | %4s мс\n" "$g_tcp" "$g_http" "$g_bytes" "$g_ms"
     fi
 
     # Restore previous state first before optional user action
@@ -3711,7 +3854,7 @@ run_probe_target() {
         printf "  Это блокировка по IP на уровне провайдера (или порт закрыт). DPI-обход (zapret2) это не пробивает.\n"
     elif [ "$g_ok" = "1" ] && [ "$n_ok" = "0" ]; then
         rec="game"
-        printf "${C_GREEN}Рекомендация: работает ИГРОВАЯ стратегия (GameFilter=all + stun.bin/-d2): %sB / %sмс.${C_RESET}\n" "$g_bytes" "$g_ms"
+        printf "${C_GREEN}Рекомендация: работает ИГРОВАЯ стратегия (GameFilter=all + quic_ttl3): %sB / %sмс.${C_RESET}\n" "$g_bytes" "$g_ms"
     elif [ "$n_ok" = "1" ] && [ "$g_ok" = "0" ]; then
         rec="normal"
         printf "${C_GREEN}Рекомендация: работает ОБЫЧНАЯ стратегия (GameFilter=disabled): %sB / %sмс — игровая мешает.${C_RESET}\n" "$n_bytes" "$n_ms"
@@ -3733,7 +3876,7 @@ run_probe_target() {
     if [ "$interactive" = "1" ]; then
         echo ""
         echo "  Действия с проверенным адресом:"
-        [ "$rec" = "game" ]   && echo "    1. Включить ИГРОВУЮ стратегию (GameFilter=all, stun_d2, IPSet=any)"
+        [ "$rec" = "game" ]   && echo "    1. Включить ИГРОВУЮ стратегию (GameFilter=all, quic_ttl3, IPSet=any)"
         [ "$rec" = "normal" ] && echo "    1. Включить ОБЫЧНУЮ стратегию (GameFilter=disabled, IPSet=any)"
         printf "    2. Добавить '%s' в мой список ОБХОДА\n" "$PROBE_HOST"
         printf "    3. Добавить '%s' в мой список ИСКЛЮЧЕНИЙ (не трогать через zapret2)\n" "$PROBE_HOST"
@@ -3744,7 +3887,7 @@ run_probe_target() {
         case "$act" in
             1)
                 if [ "$rec" = "game" ]; then
-                    GAME_FILTER_MODE="all"; GAME_UDP_STRATEGY="stun_d2"; IPSET_MODE="any"
+                    GAME_FILTER_MODE="all"; GAME_UDP_STRATEGY="quic_ttl3"; IPSET_MODE="any"
                     silent_reapply_zapret2
                     printf "${C_GREEN}[OK] Игровая стратегия включена.${C_RESET}\n"
                 elif [ "$rec" = "normal" ]; then
@@ -3870,7 +4013,7 @@ menu_tests_and_diagnostics() {
         clear_screen
         printf "${C_BOLD}${C_CYAN}=== ТЕСТЫ, ГИБРИД И ДИАГНОСТИКА ===${C_RESET}\n"
         printf "  Стратегия: ${C_CYAN}%s${C_RESET} | GameFilter: ${C_CYAN}%s(%s)${C_RESET} | YT: ${C_CYAN}%s${C_RESET}\n\n" \
-            "$(get_current_strategy)" "$GAME_FILTER_MODE" "${GAME_UDP_STRATEGY:-stun_d2}" "$YOUTUBE_WS_MODE"
+            "$(get_current_strategy)" "$GAME_FILTER_MODE" "${GAME_UDP_STRATEGY:-flowseal}" "$YOUTUBE_WS_MODE"
 
         echo "  1. Тест и рейтинг стратегий Flowseal (быстрый 8 шт. / полный все)"
         printf "  ${C_CYAN}2. Собрать СВОЮ гибридную стратегию (лучшее для YouTube + Discord + CDN)${C_RESET}\n"
@@ -3920,7 +4063,7 @@ menu_settings() {
         printf "${C_BOLD}${C_CYAN}=== НАСТРОЙКИ ОБХОДА, ИГР И УСКОРЕНИЯ ===${C_RESET}\n"
         printf "${C_GRAY}(все изменения автоматически и тихо применяются к zapret2)${C_RESET}\n\n"
         printf "  1. Game Filter (режим игр)        [%s]\n" "$GAME_FILTER_MODE"
-        printf "  2. UDP-стратегия игр              [%s]\n" "${GAME_UDP_STRATEGY:-stun_d2}"
+        printf "  2. UDP-стратегия игр              [%s]\n" "${GAME_UDP_STRATEGY:-flowseal}"
         printf "  3. IPSet Filter (охват IP)        [%s]\n" "$IPSET_MODE"
         printf "  4. YouTube / *.googlevideo.com    [%s]\n" "$YOUTUBE_WS_MODE"
         printf "  5. Режим TTL фейков               [%s]\n" "$(get_ttl_label)"
@@ -4063,12 +4206,26 @@ menu_backup_restore() {
     ask_input ch
     case "$ch" in
         1)
-            local ts file
+            local ts file paths="" p lf
             ts=$(date +%Y%m%d_%H%M%S)
             file="${bdir}/zapret2_${ts}.tar.gz"
-            tar -czf "$file" /etc/config/zapret2 /etc/z2flow /opt/zapret2/lua/flowseal-blobs.lua /opt/zapret2/lua/wssize-*.lua /opt/zapret2/files/fake/flowseal /opt/zapret2/ipset/flowseal "$USER_HOSTS_FILE" "$USER_HOSTS_EXCL_FILE" "$USER_IP_FILE" "$USER_IP_EXCL_FILE" 2>/dev/null || \
-                tar -czf "$file" /etc/config/zapret2 /etc/z2flow 2>/dev/null
-            printf "${C_GREEN}[OK] Бэкап сохранён: %s${C_RESET}\n" "$file"
+            for p in /etc/config/zapret2 /etc/z2flow /opt/zapret2/files/fake/flowseal /opt/zapret2/ipset/flowseal \
+                "$USER_HOSTS_FILE" "$USER_HOSTS_EXCL_FILE" "$USER_IP_FILE" "$USER_IP_EXCL_FILE"; do
+                [ -e "$p" ] && paths="${paths} ${p}"
+            done
+            for lf in "${Z2_LUA}"/*.lua; do
+                [ -f "$lf" ] || continue
+                case "$(basename "$lf")" in
+                    zapret-*.lua) continue ;;
+                    *) paths="${paths} ${lf}" ;;
+                esac
+            done
+            if [ -n "$paths" ] && tar -czf "$file" $paths 2>/dev/null; then
+                printf "${C_GREEN}[OK] Бэкап сохранён: %s${C_RESET}\n" "$file"
+            else
+                rm -f "$file"
+                printf "${C_RED}[!] Ошибка создания бэкапа (проверьте свободное место).${C_RESET}\n"
+            fi
             pause
             ;;
         2)
@@ -4089,11 +4246,16 @@ menu_backup_restore() {
             case "$num" in *[!0-9]*) return ;; esac
             f=$(sed -n "${num}p" "$list")
             if [ -n "$f" ] && [ -f "$f" ]; then
-                tar -xzf "$f" -C /
-                load_settings
-                /opt/zapret2/sync_config.sh >/dev/null 2>&1
-                /etc/init.d/zapret2 restart >/dev/null 2>&1
-                printf "${C_GREEN}[OK] Восстановлено из %s${C_RESET}\n" "$(basename "$f")"
+                if tar -xzf "$f" -C / 2>/dev/null; then
+                    load_settings
+                    if is_zapret2_installed; then
+                        /opt/zapret2/sync_config.sh >/dev/null 2>&1 || true
+                        /etc/init.d/zapret2 restart >/dev/null 2>&1 || true
+                    fi
+                    printf "${C_GREEN}[OK] Восстановлено из %s${C_RESET}\n" "$(basename "$f")"
+                else
+                    printf "${C_RED}[!] Ошибка распаковки бэкапа %s.${C_RESET}\n" "$(basename "$f")"
+                fi
                 pause
             fi
             ;;
@@ -4103,13 +4265,20 @@ menu_backup_restore() {
 install_self_binary() {
     clear_screen
     printf "${C_CYAN}[*] Обновляю /usr/bin/z2flow с GitHub...${C_RESET}\n"
-    if http_get "$Z2FLOW_SELF_URL" "/usr/bin/z2flow.tmp"; then
-        tr -d '\r' < "/usr/bin/z2flow.tmp" > "/usr/bin/z2flow"
-        rm -f "/usr/bin/z2flow.tmp"
-        chmod +x /usr/bin/z2flow
-        printf "${C_GREEN}[OK] Готово! Теперь менеджер запускается командой: z2flow${C_RESET}\n"
+    local tmp_dl="/usr/bin/z2flow.dl.tmp" tmp_new="/usr/bin/z2flow.new"
+    if http_get "$Z2FLOW_SELF_URL" "$tmp_dl" && [ -s "$tmp_dl" ]; then
+        tr -d '\r' < "$tmp_dl" > "$tmp_new"
+        rm -f "$tmp_dl"
+        if head -n 1 "$tmp_new" | grep -q '^#!/bin/sh' && grep -q 'Z2FLOW_VERSION=' "$tmp_new" && sh -n "$tmp_new" 2>/dev/null; then
+            chmod +x "$tmp_new"
+            mv -f "$tmp_new" "/usr/bin/z2flow"
+            printf "${C_GREEN}[OK] Готово! Теперь менеджер запускается командой: z2flow${C_RESET}\n"
+        else
+            rm -f "$tmp_new"
+            printf "${C_RED}[!] Скачанный файл повреждён или не прошёл проверку sh -n — обновление отменено!${C_RESET}\n"
+        fi
     else
-        rm -f "/usr/bin/z2flow.tmp"
+        rm -f "$tmp_dl" "$tmp_new"
         printf "${C_RED}[!] Не удалось скачать %s${C_RESET}\n" "$Z2FLOW_SELF_URL"
     fi
 }
@@ -4176,7 +4345,7 @@ show_menu() {
         printf "  Стратегия:   ${C_CYAN}%s${C_RESET}\n" "$(get_current_strategy)"
         printf "  Offloading:  %s\n" "$(get_flowoffload_status)"
         printf "  Параметры:   Game=%s(%s) | IPSet=%s | YT=%s | TTL=%s\n" \
-            "$GAME_FILTER_MODE" "${GAME_UDP_STRATEGY:-stun_d2}" "$IPSET_MODE" "$YOUTUBE_WS_MODE" "$TTL_MODE"
+            "$GAME_FILTER_MODE" "${GAME_UDP_STRATEGY:-flowseal}" "$IPSET_MODE" "$YOUTUBE_WS_MODE" "$TTL_MODE"
         if [ "$(get_debug_log_enabled)" = "1" ]; then
             printf "  Отладка:     ${C_YELLOW}Debug-лог ВКЛ (отключите после проверки в п.4 -> п.7)${C_RESET}\n"
         fi
@@ -4193,7 +4362,10 @@ show_menu() {
         printf "${C_CYAN}============================================================${C_RESET}\n"
         printf "Выберите пункт (0-6): "
         local choice=""
-        ask_input choice
+        if ! ask_input choice; then
+            echo ""
+            exit 0
+        fi
 
         case "$choice" in
             1) auto_setup_all; pause ;;
@@ -4212,20 +4384,44 @@ init_dirs
 load_settings
 
 case "${1:-}" in
-    --auto)          auto_setup_all ;;
-    --hybrid)        run_hybrid_cli "${2:-quick}" ;;
+    "")                   show_menu ;;
+    -h|--help)
+        echo "z2flow v${Z2FLOW_VERSION} — Flowseal -> OpenWrt zapret2 Manager"
+        echo "Использование: z2flow [опция]"
+        echo "  (без аргументов)          интерактивное меню"
+        echo "  --auto                    автоматическая настройка в 1 клик"
+        echo "  --apply <стратегия.bat>   применить указанную стратегию"
+        echo "  --list                    список доступных стратегий"
+        echo "  --hybrid [quick|full]     собрать свою гибридную стратегию"
+        echo "  --blockcheck2 [fast|deep] [keep|apply]"
+        echo "  --blockcheck2-target <host[:port]> [fast|deep]"
+        echo "  --games | --google        проверка игр/EU и сервисов Google/YouTube"
+        echo "  --probe <host[:port]>     сравнить Напрямую / Обычная / Игровая"
+        echo "  --add-bypass <dom|ip>     добавить в приоритетный обход"
+        echo "  --add-exclude <dom|ip>    добавить в исключения"
+        echo "  --update-assets | --update-exclude"
+        echo "  --doctor | --status"
+        ;;
+    --auto)               auto_setup_all ;;
+    --hybrid)             run_hybrid_cli "${2:-quick}" ;;
     --blockcheck2)        run_blockcheck2_builder "${2:-fast}" 0 "${3:-keep}" ;;
     --blockcheck2-target) run_blockcheck2_target "${2:-}" "${3:-fast}" 0 ;;
-    --games)         ensure_assets_present >/dev/null && run_games_check 0 ;;
-    --google)        ensure_assets_present >/dev/null && run_google_check ;;
-    --probe)         ensure_assets_present >/dev/null && run_probe_target "${2:-}" 0 ;;
-    --add-bypass)    add_to_user_bypass "${2:-}" ;;
-    --add-exclude)   add_to_user_exclude "${2:-}" ;;
-    --update-assets) update_flowseal_assets && silent_reapply_zapret2 ;;
-    --update-exclude) update_exclude_from_repo && silent_reapply_zapret2 ;;
-    --doctor)        run_diagnostics ;;
-    --list)          ensure_assets_present >/dev/null && cat "${CACHE_DIR}/strategies.list" ;;
-    --apply)         ensure_assets_present && convert_and_apply_bat "${2:-}" 0 ;;
+    --games)              run_games_check 0 ;;
+    --google)             run_google_check ;;
+    --probe)              run_probe_target "${2:-}" 0 ;;
+    --add-bypass)         add_to_user_bypass "${2:-}" ;;
+    --add-exclude)        add_to_user_exclude "${2:-}" ;;
+    --update-assets)      update_flowseal_assets && silent_reapply_zapret2 ;;
+    --update-exclude)     update_exclude_from_repo && silent_reapply_zapret2 ;;
+    --doctor)             run_diagnostics ;;
+    --list)               ensure_assets_present && cat "${CACHE_DIR}/strategies.list" ;;
+    --apply)
+        if [ -z "${2:-}" ]; then
+            printf "${C_RED}[!] Укажите имя стратегии: z2flow --apply 'general (EXP).bat'${C_RESET}\n"
+            exit 1
+        fi
+        ensure_assets_present && convert_and_apply_bat "$2" 0
+        ;;
     --status)
         echo "version=${Z2FLOW_VERSION}"
         echo "installed=$(is_zapret2_installed && echo 1 || echo 0)"
@@ -4236,5 +4432,8 @@ case "${1:-}" in
         echo "ttl_mode=${TTL_MODE}"
         echo "debug_log=$(get_debug_log_enabled)"
         ;;
-    *)               show_menu ;;
+    *)
+        printf "${C_RED}[!] Неизвестная опция: %s (см. z2flow --help)${C_RESET}\n" "$1"
+        exit 1
+        ;;
 esac
