@@ -1,10 +1,10 @@
 #!/bin/sh
-# z2flow v2.15 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
+# z2flow v2.16 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
 # Works on OpenWrt BusyBox ash (apk & opkg), zero GitHub API rate-limit issues, no Python/jq required.
 
 set -u
 
-Z2FLOW_VERSION="2.15"
+Z2FLOW_VERSION="2.16"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 USER_EXCLUDE_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/zapret-hosts-user-exclude.txt"
 
@@ -56,7 +56,7 @@ GAME_UDP_RANGE="1024-65535"
 GAME_UDP_STRATEGY="flowseal"    # flowseal (default .bat) | quic_ttl3 (quic_4pda+ACTIVE_GAME ttl=3) | stun_d2 (legacy stun.bin + -d2)
 IPSET_MODE="any"                # any | loaded | none
 YOUTUBE_WS_MODE="multisplit"    # multisplit | multidisorder | hostfakesplit | ws-hfs | ws-disorder | ws-disorder2 | ws-fake | disabled
-STRIP_IP_ID_ZERO="1"            # 1 = strip :ip_id=zero from all desync rules (ISP DPI blocks ip_id=zero on video/CDN)
+STRIP_IP_ID_ZERO="0"            # 0 = keep raw Flowseal flags; 1 = strip :ip_id=zero (auto-detected by probe_dpi_flags in Auto-Setup)
 TTL_MODE="ttl5"                 # ttl5 | autottl | custom | off
 TTL_CUSTOM="5"
 ACTIVE_STRATEGY=""
@@ -150,7 +150,7 @@ GAME_UDP_RANGE='${GAME_UDP_RANGE}'
 GAME_UDP_STRATEGY='${GAME_UDP_STRATEGY}'
 IPSET_MODE='${IPSET_MODE}'
 YOUTUBE_WS_MODE='${YOUTUBE_WS_MODE}'
-STRIP_IP_ID_ZERO='${STRIP_IP_ID_ZERO:-1}'
+STRIP_IP_ID_ZERO='${STRIP_IP_ID_ZERO:-0}'
 TTL_MODE='${TTL_MODE}'
 TTL_CUSTOM='${TTL_CUSTOM}'
 ACTIVE_STRATEGY='${ACTIVE_STRATEGY}'
@@ -952,6 +952,17 @@ ${u_excl}
 --lua-desync=multisplit:pos=1,midsld:seqovl=1
 --new"
             ;;
+        multisplit-ipid)
+            # Internal A/B probe profile: multisplit WITH :ip_id=zero to test whether ISP drops IP-ID=0 packets
+            yws_profile="${yt_quic_drop}
+--name=Googlevideo
+--filter-tcp=443
+--hostlist-domains=googlevideo.com
+${u_excl}
+--payload=tls_client_hello
+--lua-desync=multisplit:pos=1,midsld:seqovl=1:ip_id=zero
+--new"
+            ;;
         ws-hfs)
             # RFC 7323 strip_scale + wssize:wsize=1 + hostfakesplit:nofake2 (100% GGC + full HW Offload speed) + QUIC drop
             ensure_wssize_noscale_lua
@@ -1045,7 +1056,7 @@ ${ws_tail}
         -v gf_udp="$gf_udp" \
         -v game_udp_strat="${GAME_UDP_STRATEGY:-flowseal}" \
         -v ipset_mode="$IPSET_MODE" \
-        -v strip_ipid="${STRIP_IP_ID_ZERO:-1}" \
+        -v strip_ipid="${STRIP_IP_ID_ZERO:-0}" \
         -v yws_mode="$YOUTUBE_WS_MODE" \
         -v yws_opts="$yws_opts" \
         -v yws_profile="$yws_profile" \
@@ -3984,37 +3995,348 @@ menu_probe_target() {
 }
 
 # ==============================================================================
-# AUTO SETUP (ONE-CLICK: INSTALL/UPDATE + ASSETS + OFFLOAD + BENCHMARK + APPLY)
+# AUTO-DETECT ISP DPI FLAGS (:ip_id=zero AND wssize) BEFORE STRIPPING
+# ==============================================================================
+_eval_dpi_flag_4targets() {
+    # Sets PF_OK (0..4), PF_VID (0/1), PF_MS, PF_DET
+    local ggc="${BENCH_GGC_HOST:-rr1---sn-4g5ednsz.googlevideo.com}"
+    PF_OK=0; PF_VID=0; PF_MS=0; PF_DET=""
+    if test_one_url "https://www.youtube.com" 10000; then
+        PF_OK=$((PF_OK+1)); PF_MS=$((PF_MS+LAST_TEST_MS)); PF_DET="YT+"
+    else
+        PF_MS=$((PF_MS+4000)); PF_DET="YT-"
+    fi
+    if test_one_url "https://${ggc}/generate_204" 0; then
+        PF_OK=$((PF_OK+1)); PF_VID=1; PF_MS=$((PF_MS+LAST_TEST_MS)); PF_DET="${PF_DET} VID+"
+    else
+        PF_MS=$((PF_MS+4000)); PF_DET="${PF_DET} VID-"
+    fi
+    if test_one_url "https://discord.com" 10000; then
+        PF_OK=$((PF_OK+1)); PF_MS=$((PF_MS+LAST_TEST_MS)); PF_DET="${PF_DET} DC+"
+    else
+        PF_MS=$((PF_MS+4000)); PF_DET="${PF_DET} DC-"
+    fi
+    if test_one_url "https://portwatch-vi.xyz/" 25000; then
+        PF_OK=$((PF_OK+1)); PF_MS=$((PF_MS+LAST_TEST_MS)); PF_DET="${PF_DET} PW+"
+    else
+        PF_MS=$((PF_MS+4000)); PF_DET="${PF_DET} PW-"
+    fi
+}
+
+probe_dpi_flags() {
+    # $1 = 1 to skip clear_screen (when called inside auto_setup_all)
+    local no_clear="${1:-0}"
+    [ "$no_clear" != "1" ] && clear_screen
+    if ! is_zapret2_installed; then
+        printf "${C_RED}[!] zapret2 не установлен. Сначала запустите автонастройку (п. 1).${C_RESET}\n"
+        return 1
+    fi
+    ensure_assets_present || return 1
+
+    local sdir base_strat
+    sdir=$(strat_dir)
+    base_strat=$(get_current_strategy)
+    if [ -z "$base_strat" ] || [ ! -f "${sdir}/${base_strat}" ]; then
+        if [ -f "${sdir}/general (EXP).bat" ]; then
+            base_strat="general (EXP).bat"
+        else
+            base_strat=$(awk '/^general/{print; exit}' "${CACHE_DIR}/strategies.list" 2>/dev/null || true)
+        fi
+    fi
+    [ -z "$base_strat" ] && { printf "${C_RED}[!] Нет стратегий для проверки флагов.${C_RESET}\n"; return 1; }
+
+    local orig_strip="${STRIP_IP_ID_ZERO:-0}" orig_yt="$YOUTUBE_WS_MODE"
+    BENCH_GGC_HOST=""
+    _init_bench_ggc_host
+
+    printf "${C_BOLD}${C_CYAN}=== АВТОПРОВЕРКА ФЛАГОВ ПРОВАЙДЕРА (:ip_id=zero И wssize) ===${C_RESET}\n"
+    printf "  Базовая стратегия: ${C_CYAN}%s${C_RESET} | Видеосервер: ${C_CYAN}%s${C_RESET}\n\n" "$base_strat" "$BENCH_GGC_HOST"
+
+    # --- Test A: WITH :ip_id=zero ---
+    local w_ok=0 w_vid=0 w_ms=16000 w_det="ERR"
+    STRIP_IP_ID_ZERO="0"
+    YOUTUBE_WS_MODE="multisplit-ipid"
+    if convert_and_apply_bat "$base_strat" 1 >/dev/null 2>&1; then
+        sleep 1
+        _eval_dpi_flag_4targets
+        w_ok="$PF_OK"; w_vid="$PF_VID"; w_ms="$PF_MS"; w_det="$PF_DET"
+    fi
+    printf "  1) С флагом :ip_id=zero:     %d/4 (%5dms)  [%s]\n" "$w_ok" "$w_ms" "$w_det"
+
+    # --- Test B: WITHOUT :ip_id=zero ---
+    local wo_ok=0 wo_vid=0 wo_ms=16000 wo_det="ERR"
+    STRIP_IP_ID_ZERO="1"
+    YOUTUBE_WS_MODE="multisplit"
+    if convert_and_apply_bat "$base_strat" 1 >/dev/null 2>&1; then
+        sleep 1
+        _eval_dpi_flag_4targets
+        wo_ok="$PF_OK"; wo_vid="$PF_VID"; wo_ms="$PF_MS"; wo_det="$PF_DET"
+    fi
+    printf "  2) Без флага :ip_id=zero:    %d/4 (%5dms)  [%s]\n" "$wo_ok" "$wo_ms" "$wo_det"
+
+    # Decide strictly on evidence: only strip :ip_id=zero if ISP actually hurts it!
+    if [ "$wo_ok" -gt "$w_ok" ] || { [ "$wo_vid" = "1" ] && [ "$w_vid" = "0" ]; }; then
+        STRIP_IP_ID_ZERO="1"
+        printf "\n  ${C_YELLOW}[!] Вывод: провайдер РЕЖЕТ пакеты с :ip_id=zero -> автообрезка :ip_id=zero ВКЛЮЧЕНА.${C_RESET}\n"
+    else
+        STRIP_IP_ID_ZERO="0"
+        printf "\n  ${C_GREEN}[OK] Вывод: провайдер ПРОПУСКАЕТ :ip_id=zero нормально -> оставляем оригинальные флаги (обрезка ВЫКЛ).${C_RESET}\n"
+    fi
+
+    # --- Test C: Check wssize (ws-hfs) vs clean multisplit/multidisorder on YouTube + Video GGC ---
+    local ws_ok=0 ws_vid=0 ws_ms=8000
+    YOUTUBE_WS_MODE="ws-hfs"
+    if convert_and_apply_bat "$base_strat" 1 >/dev/null 2>&1; then
+        sleep 1
+        if test_one_url "https://www.youtube.com" 10000; then
+            ws_ok=$((ws_ok+1)); ws_ms="$LAST_TEST_MS"
+        else
+            ws_ms=4000
+        fi
+        if test_one_url "https://${BENCH_GGC_HOST}/generate_204" 0; then
+            ws_ok=$((ws_ok+1)); ws_vid=1; ws_ms=$((ws_ms+LAST_TEST_MS))
+        else
+            ws_ms=$((ws_ms+4000))
+        fi
+    fi
+
+    local chosen_yt="multisplit"
+    if [ "$wo_vid" = "1" ]; then
+        chosen_yt="multisplit"
+        if [ "$ws_vid" = "0" ]; then
+            printf "  ${C_YELLOW}[!] Сжатие окна wssize на видео YouTube: РЕЖЕТСЯ (%d/2) -> выбран чистый профиль 'multisplit'.${C_RESET}\n" "$ws_ok"
+        else
+            printf "  ${C_GREEN}[OK] Сжатие окна wssize: работает (%d/2, %d мс), но чистый 'multisplit' быстрее и универсальнее — выбран 'multisplit'.${C_RESET}\n" "$ws_ok" "$ws_ms"
+        fi
+    elif [ "$ws_vid" = "1" ]; then
+        chosen_yt="ws-hfs"
+        printf "  ${C_GREEN}[OK] На вашем провайдере видео YouTube лучше идёт через 'ws-hfs' (%d/2, %d мс) -> выбран 'ws-hfs'.${C_RESET}\n" "$ws_ok" "$ws_ms"
+    else
+        # Fallback check: try multidisorder
+        YOUTUBE_WS_MODE="multidisorder"
+        if convert_and_apply_bat "$base_strat" 1 >/dev/null 2>&1; then
+            sleep 1
+            if test_one_url "https://${BENCH_GGC_HOST}/generate_204" 0; then
+                chosen_yt="multidisorder"
+                printf "  ${C_GREEN}[OK] Видеосервер YouTube ответил на 'multidisorder' -> выбран 'multidisorder'.${C_RESET}\n"
+            else
+                chosen_yt="$orig_yt"
+                [ "$chosen_yt" = "multisplit-ipid" ] && chosen_yt="multisplit"
+                printf "  ${C_YELLOW}[!] Видеосервер не ответил ни на один базовый профиль — оставлен '%s'.${C_RESET}\n" "$chosen_yt"
+            fi
+        fi
+    fi
+
+    YOUTUBE_WS_MODE="$chosen_yt"
+    save_settings
+    convert_and_apply_bat "$base_strat" 1 >/dev/null 2>&1 || true
+    return 0
+}
+
+# ==============================================================================
+# AUTO-CHECK & AUTO-FIX STEAM (11 DOMAINS: AUTO BYPASS / EXCLUDE SWITCHING)
+# ==============================================================================
+_steam_dom_mode() {
+    # $1 = domain -> echoes BYPASS | EXCLUDE | BYPASS(IP)
+    local d="$1"
+    if [ -f "$USER_HOSTS_FILE" ] && grep -Fx -- "$d" "$USER_HOSTS_FILE" >/dev/null 2>&1; then
+        echo "BYPASS"
+        return 0
+    fi
+    if check_builtin_exclude_hit "$d" >/dev/null 2>&1; then
+        echo "EXCLUDE"
+        return 0
+    fi
+    echo "BYPASS(IP)"
+}
+
+_steam_set_dom_mode() {
+    # $1 = domain, $2 = BYPASS | EXCLUDE (batches list edits without restarting zapret2)
+    local d="$1" mode="$2"
+    ensure_user_lists
+    if [ "$mode" = "BYPASS" ]; then
+        remove_exact_from_list "$USER_HOSTS_EXCL_FILE" "$d" >/dev/null 2>&1 || true
+        if ! grep -Fx -- "$d" "$USER_HOSTS_FILE" >/dev/null 2>&1; then
+            printf "%s\n" "$d" >> "$USER_HOSTS_FILE"
+        fi
+    else
+        remove_exact_from_list "$USER_HOSTS_FILE" "$d" >/dev/null 2>&1 || true
+        if ! check_builtin_exclude_hit "$d" >/dev/null 2>&1; then
+            printf "%s\n" "$d" >> "$USER_HOSTS_EXCL_FILE"
+        fi
+    fi
+}
+
+_steam_test_one() {
+    # $1 = url, $2 = min_bytes; retries once on failure to avoid transient blips
+    if test_one_url "$1" "$2"; then return 0; fi
+    sleep 1
+    test_one_url "$1" "$2"
+}
+
+_steam_verify_stable() {
+    # $1 = url, $2 = min_bytes; requires 2 consecutive OK replies after flip so Akamai/CDN edge jitter never causes false keeps
+    test_one_url "$1" "$2" || return 1
+    local m1="$LAST_TEST_MS"
+    test_one_url "$1" "$2" || return 1
+    LAST_TEST_MS=$(( (m1 + LAST_TEST_MS) / 2 ))
+    return 0
+}
+
+fix_steam_now() {
+    # $1 = 1 to skip clear_screen (when called inside auto_setup_all / fix_all_now)
+    local no_clear="${1:-0}"
+    [ "$no_clear" != "1" ] && clear_screen
+    if ! is_zapret2_installed; then
+        printf "${C_RED}[!] zapret2 не установлен. Сначала запустите автонастройку (п. 1).${C_RESET}\n"
+        return 1
+    fi
+    ensure_user_lists
+
+    printf "${C_BOLD}${C_CYAN}=== ПРОВЕРКА И АВТОПОЧИНКА STEAM (МАГАЗИН, ПРОФИЛИ, КАРТИНКИ, CDN) ===${C_RESET}\n"
+    printf "  Стратегия: ${C_CYAN}%s${C_RESET}\n\n" "$(get_current_strategy)"
+    printf "%-34s | %-10s | %-6s | %s\n" "Домен Steam" "Режим" "Статус" "Отклик / Раздел"
+    echo "-----------------------------------+------------+--------+--------------------------"
+
+    local targets_f="/tmp/z2_steam_targets.txt"
+    local flips_f="/tmp/z2_steam_flips.txt"
+    local changes_f="/tmp/z2_steam_changes.txt"
+    : > "$flips_f"
+    : > "$changes_f"
+
+    cat > "$targets_f" <<'EOF'
+store.steampowered.com|20000|Магазин|https://store.steampowered.com/about/
+steamcommunity.com|18000|Сообщество/Профили|https://steamcommunity.com/
+api.steampowered.com|20|Steam API|https://api.steampowered.com/ISteamWebAPIUtil/GetServerInfo/v1/
+login.steampowered.com|0|Авторизация|https://login.steampowered.com/
+cdn.cloudflare.steamstatic.com|18000|Cloudflare CDN|https://cdn.cloudflare.steamstatic.com/steam/apps/730/header.jpg
+shared.fastly.steamstatic.com|18000|Обложки Fastly|https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/730/header.jpg
+avatars.fastly.steamstatic.com|1000|Аватары Fastly|https://avatars.fastly.steamstatic.com/fef49e7fa7e1997310d705b2a6158ff8dc1cdfeb_full.jpg
+community.fastly.steamstatic.com|18000|CSS/JS Сообщества|https://community.fastly.steamstatic.com/public/shared/css/shared_global.css
+store.fastly.steamstatic.com|18000|CSS/JS Магазина|https://store.fastly.steamstatic.com/public/shared/css/shared_global.css
+steamcdn-a.akamaihd.net|18000|Akamai CDN|https://steamcdn-a.akamaihd.net/steam/apps/730/header.jpg
+images.steamusercontent.com|0|Мастерская/Скрины|https://images.steamusercontent.com/
+EOF
+
+    local tot=0 ok_cnt=0 dom min_b lbl url cur_mode
+    while IFS='|' read -r dom min_b lbl url; do
+        [ -z "$dom" ] && continue
+        tot=$((tot + 1))
+        cur_mode=$(_steam_dom_mode "$dom")
+        if _steam_test_one "$url" "$min_b"; then
+            ok_cnt=$((ok_cnt + 1))
+            printf "%-34s | %-10s | ${C_GREEN}OK    ${C_RESET} | %4d мс (%s)\n" "$dom" "$cur_mode" "$LAST_TEST_MS" "$lbl"
+        else
+            printf "%-34s | %-10s | ${C_RED}FAIL  ${C_RESET} | таймаут (%s)\n" "$dom" "$cur_mode" "$lbl"
+            printf "%s|%s|0|4000|%s|%s|%s\n" "$dom" "$cur_mode" "$min_b" "$lbl" "$url" >> "$flips_f"
+        fi
+    done < "$targets_f"
+
+    STEAM_LAST_OK="$ok_cnt"
+    STEAM_LAST_TOT="$tot"
+
+    if [ ! -s "$flips_f" ]; then
+        rm -f "$targets_f" "$flips_f" "$changes_f"
+        printf "\n${C_GREEN}[OK] Steam полностью исправен (%d/%d доменов работают) — правки не требуются!${C_RESET}\n" "$ok_cnt" "$tot"
+        return 0
+    fi
+
+    printf "\n${C_CYAN}[*] Найдено неработающих доменов Steam — автоматически проверяю переключение (ОБХОД <-> ИСКЛЮЧЕНИЯ)...${C_RESET}\n"
+    local old_mode old_ok old_ms new_mode
+    while IFS='|' read -r dom old_mode old_ok old_ms min_b lbl url; do
+        [ -z "$dom" ] && continue
+        if [ "$old_mode" = "EXCLUDE" ]; then
+            new_mode="BYPASS"
+        else
+            new_mode="EXCLUDE"
+        fi
+        _steam_set_dom_mode "$dom" "$new_mode"
+    done < "$flips_f"
+
+    silent_reapply_zapret2
+    sleep 2
+
+    local need_rollback=0 fixed_cnt=0
+    while IFS='|' read -r dom old_mode old_ok old_ms min_b lbl url; do
+        [ -z "$dom" ] && continue
+        if [ "$old_mode" = "EXCLUDE" ]; then
+            new_mode="BYPASS"
+        else
+            new_mode="EXCLUDE"
+        fi
+        if _steam_verify_stable "$url" "$min_b"; then
+            ok_cnt=$((ok_cnt + 1))
+            fixed_cnt=$((fixed_cnt + 1))
+            printf "  ${C_GREEN}[+] %s: %s -> %s (OK x2, %d мс)${C_RESET}\n" "$dom" "$old_mode" "$new_mode" "$LAST_TEST_MS"
+            printf "%s (%s -> %s)\n" "$dom" "$old_mode" "$new_mode" >> "$changes_f"
+        else
+            # Flip did not fix reliably -> roll back to original mode
+            if [ "$old_mode" = "BYPASS(IP)" ]; then
+                remove_exact_from_list "$USER_HOSTS_EXCL_FILE" "$dom" >/dev/null 2>&1 || true
+            elif [ "$old_mode" = "BYPASS" ]; then
+                _steam_set_dom_mode "$dom" "BYPASS"
+            else
+                _steam_set_dom_mode "$dom" "EXCLUDE"
+            fi
+            need_rollback=1
+            printf "  ${C_YELLOW}[-] %s: переключение в %s не помогло — возвращён в %s${C_RESET}\n" "$dom" "$new_mode" "$old_mode"
+        fi
+    done < "$flips_f"
+
+    if [ "$need_rollback" = "1" ]; then
+        silent_reapply_zapret2
+    fi
+
+    STEAM_LAST_OK="$ok_cnt"
+    STEAM_LAST_TOT="$tot"
+    rm -f "$targets_f" "$flips_f" "$changes_f"
+
+    echo ""
+    if [ "$ok_cnt" -eq "$tot" ]; then
+        printf "${C_GREEN}[OK] Steam починен! Доступно %d/%d доменов (изменено правил: %d).${C_RESET}\n" "$ok_cnt" "$tot" "$fixed_cnt"
+        return 0
+    else
+        printf "${C_YELLOW}[!] Steam: доступно %d/%d доменов (изменено правил: %d). Для оставшихся попробуйте сменить стратегию.${C_RESET}\n" "$ok_cnt" "$tot" "$fixed_cnt"
+        return 1
+    fi
+}
+
+# ==============================================================================
+# AUTO SETUP (ONE-CLICK: INSTALL + FLAGS PROBE + HYBRID + YT/VIDEO + DISCORD + STEAM)
 # ==============================================================================
 auto_setup_all() {
     clear_screen
-    printf "${C_BOLD}${C_CYAN}=== АВТОМАТИЧЕСКАЯ НАСТРОЙКА Z2FLOW ===${C_RESET}\n\n"
+    printf "${C_BOLD}${C_CYAN}=== АВТОНАСТРОЙКА Z2FLOW В 1 КЛИК (ГИБРИД + YOUTUBE + DISCORD + STEAM) ===${C_RESET}\n\n"
     print_quick_warnings
 
     local latest_tag cur_ver
     latest_tag=$(get_latest_zapret2_tag)
 
     if ! is_zapret2_installed; then
-        printf "${C_CYAN}[1/4] zapret2 не установлен — устанавливаю последнюю версию...${C_RESET}\n"
+        printf "${C_CYAN}[1/6] zapret2 не установлен — устанавливаю последнюю версию...${C_RESET}\n"
         install_zapret2_latest || return 1
     else
         cur_ver=$(get_zapret2_version)
         local latest_num="${latest_tag#v}"
         if [ -n "$latest_num" ] && ! printf '%s' "$cur_ver" | grep -q "$latest_num"; then
-            printf "${C_CYAN}[1/4] Найдено обновление zapret2 (%s -> %s) — обновляю...${C_RESET}\n" "$cur_ver" "$latest_tag"
+            printf "${C_CYAN}[1/6] Найдено обновление zapret2 (%s -> %s) — обновляю...${C_RESET}\n" "$cur_ver" "$latest_tag"
             install_zapret2_latest || true
         else
-            printf "${C_GREEN}[1/4] zapret2 актуален (%s).${C_RESET}\n" "$cur_ver"
+            printf "${C_GREEN}[1/6] zapret2 актуален (%s).${C_RESET}\n" "$cur_ver"
         fi
     fi
 
-    printf "\n${C_CYAN}[2/4] Синхронизирую стратегии, листы, фейки и Lua-скрипты Flowseal...${C_RESET}\n"
+    printf "\n${C_CYAN}[2/6] Синхронизирую Flowseal и включаю ускорение (FLOWOFFLOAD=hardware, Game=all, IP=any)...${C_RESET}\n"
     update_flowseal_assets || return 1
-
-    printf "\n${C_CYAN}[3/4] Настраиваю Flow Offloading (hardware в zapret2, fw4=0/0)...${C_RESET}\n"
+    GAME_FILTER_MODE="all"
+    IPSET_MODE="any"
+    save_settings
     apply_flow_offloading "hardware" 0
 
-    printf "\n${C_CYAN}[4/4] Подбираю самую быструю и стабильную стратегию...${C_RESET}\n"
+    printf "\n${C_CYAN}[3/6] Проверяю флаги вашего провайдера (:ip_id=zero и wssize) перед тестом стратегий...${C_RESET}\n"
+    probe_dpi_flags 1 || true
+
+    printf "\n${C_CYAN}[4/6] Тестирую стратегии (11 целей: YouTube + видео + Discord + UDP + сайты) и собираю ГИБРИД...${C_RESET}\n"
     local list_file="${CACHE_DIR}/strategies.list"
     local test_list="${CACHE_DIR}/bench_targets.list"
     local results_file="${CACHE_DIR}/bench_results.txt"
@@ -4023,6 +4345,7 @@ auto_setup_all() {
     write_quick_bench_list "$list_file" "$test_list"
     : > "$results_file"
 
+    BENCH_GGC_HOST=""
     print_bench_header
     run_bench_batch "$test_list" "$results_file" "" 0
     sort -nr "$results_file" > "$sorted_file"
@@ -4042,34 +4365,80 @@ auto_setup_all() {
         best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f4)
     fi
 
-    # If no single strategy hit 11/11, try assembling a Hybrid strategy from the best per-service winners!
-    if [ "${best_score:-0}" -lt 11 ] 2>/dev/null && select_category_winners "$sorted_file"; then
-        if [ "$HYB_YT_STRAT" != "$HYB_DC_STRAT" ] || [ "$HYB_DC_STRAT" != "$HYB_WEB_STRAT" ]; then
-            printf "\n${C_CYAN}[*] Ни одна одиночная не выбила 11/11 — пробую собрать гибрид из лучших блоков...${C_RESET}\n"
-            if generate_hybrid_bat "$HYB_YT_STRAT" "$HYB_DC_STRAT" "$HYB_WEB_STRAT" && convert_and_apply_bat "$HYBRID_STRAT_NAME" 1; then
-                local h_row h_sc h_ms
-                h_row=$(eval_one_strategy "$HYBRID_STRAT_NAME")
-                h_sc=$(printf "%s" "$h_row" | cut -d'|' -f2)
-                h_ms=$(printf "%s" "$h_row" | cut -d'|' -f3)
-                if [ "${h_sc:-0}" -gt "${best_score:-0}" ] 2>/dev/null; then
-                    best_strat="$HYBRID_STRAT_NAME"
-                    best_score="$h_sc"
-                    best_ms="$h_ms"
+    # ALWAYS build Hybrid strategy from the best per-category blocks + enhanced Discord Voice (hyb_ttl4) + Game UDP!
+    if select_category_winners "$sorted_file"; then
+        printf "\n${C_CYAN}[*] Собираю вашу гибридную стратегию %s из лучших блоков...${C_RESET}\n" "$HYBRID_STRAT_NAME"
+        printf "    • YouTube + видео: %s (%s)\n" "$HYB_YT_STRAT" "$HYB_YT_INFO"
+        printf "    • Discord + голос: %s (%s)\n" "$HYB_DC_STRAT" "$HYB_DC_INFO"
+        printf "    • Сайты / CDN / Игры: %s (%s)\n" "$HYB_WEB_STRAT" "$HYB_WEB_INFO"
+        if generate_hybrid_bat "$HYB_YT_STRAT" "$HYB_DC_STRAT" "$HYB_WEB_STRAT" && convert_and_apply_bat "$HYBRID_STRAT_NAME" 1; then
+            local h_row h_sc h_ms h_yt h_dc h_wb
+            h_row=$(eval_one_strategy "$HYBRID_STRAT_NAME")
+            h_sc=$(printf "%s" "$h_row" | cut -d'|' -f2)
+            h_ms=$(printf "%s" "$h_row" | cut -d'|' -f3)
+            h_yt=$(printf "%s" "$h_row" | cut -d'|' -f6)
+            h_dc=$(printf "%s" "$h_row" | cut -d'|' -f8)
+            h_wb=$(printf "%s" "$h_row" | cut -d'|' -f10)
+
+            # Self-heal any regressed category from top single strategy
+            if [ -n "$best_strat" ] && [ "${h_sc:-0}" -lt "${best_score:-0}" ] 2>/dev/null; then
+                local r_yt="$HYB_YT_STRAT" r_dc="$HYB_DC_STRAT" r_wb="$HYB_WEB_STRAT"
+                [ "${h_yt:-0}" -lt 3 ] 2>/dev/null && r_yt="$best_strat"
+                [ "${h_dc:-0}" -lt 4 ] 2>/dev/null && r_dc="$best_strat"
+                [ "${h_wb:-0}" -lt 4 ] 2>/dev/null && r_wb="$best_strat"
+                if generate_hybrid_bat "$r_yt" "$r_dc" "$r_wb" && convert_and_apply_bat "$HYBRID_STRAT_NAME" 1; then
+                    h_row=$(eval_one_strategy "$HYBRID_STRAT_NAME")
+                    h_sc=$(printf "%s" "$h_row" | cut -d'|' -f2)
+                    h_ms=$(printf "%s" "$h_row" | cut -d'|' -f3)
                 fi
+            fi
+
+            if [ "${h_sc:-0}" -ge "${best_score:-0}" ] 2>/dev/null; then
+                best_strat="$HYBRID_STRAT_NAME"
+                best_score="$h_sc"
+                best_ms="$h_ms"
             fi
         fi
     fi
 
-    echo ""
-    if [ -n "$best_strat" ]; then
-        convert_and_apply_bat "$best_strat" 0
-        printf "\n${C_BOLD}${C_GREEN}=== АВТОНАСТРОЙКА ЗАВЕРШЕНА ===${C_RESET}\n"
-        printf "  zapret2:    %s\n" "$(get_zapret2_version)"
-        printf "  Стратегия:  %s (%s/11, %s мс)\n" "$best_strat" "$best_score" "$best_ms"
-        printf "  Offloading: %s\n" "$(get_flowoffload_status)"
-    else
+    if [ -z "$best_strat" ]; then
         printf "${C_RED}[!] Не удалось подобрать стратегию.${C_RESET}\n"
+        return 1
     fi
+    convert_and_apply_bat "$best_strat" 1 >/dev/null 2>&1
+
+    printf "\n${C_CYAN}[5/6] Финальная проверка YouTube + видеосерверов (*.googlevideo.com) и Discord + UDP...${C_RESET}\n"
+    _eval_discord_targets
+    local fin_dc="${DC_OK}/${DC_TOT}"
+    printf "  Discord (Web/CDN/Файлы/Голос UDP): %s (%s)\n" "$fin_dc" "$DC_DET"
+    if [ "${DC_OK:-0}" -lt "${DC_TOT:-4}" ]; then
+        fix_discord_now 1 || true
+        _eval_discord_targets
+        fin_dc="${DC_OK}/${DC_TOT}"
+    fi
+
+    local ggcs
+    ggcs=$(_discover_live_ggc_hosts)
+    _eval_youtube_targets "$ggcs"
+    local fin_yt="${YT_OK}/${YT_TOT}"
+    printf "  YouTube + видео (*.googlevideo.com): %s (режим: %s)\n" "$fin_yt" "$YOUTUBE_WS_MODE"
+    if [ "${YT_OK:-0}" -lt "${YT_TOT:-5}" ]; then
+        fix_youtube_now 1 || true
+        _eval_youtube_targets "$ggcs"
+        fin_yt="${YT_OK}/${YT_TOT}"
+    fi
+
+    printf "\n${C_CYAN}[6/6] Финальная проверка и автопочинка Steam (11 доменов)...${C_RESET}\n"
+    fix_steam_now 1 || true
+    local fin_steam="${STEAM_LAST_OK:-0}/${STEAM_LAST_TOT:-11}"
+
+    printf "\n${C_BOLD}${C_GREEN}=== АВТОНАСТРОЙКА ЗАВЕРШЕНА ===${C_RESET}\n"
+    printf "  zapret2:        %s\n" "$(get_zapret2_version)"
+    printf "  Стратегия:      %s (%s/11, %s мс)\n" "$(get_current_strategy)" "$best_score" "$best_ms"
+    printf "  Флаги ТСПУ:     Без :ip_id=zero=%s | Видео YouTube=%s\n" \
+        "$([ "${STRIP_IP_ID_ZERO:-0}" = "1" ] && echo "ВКЛ" || echo "ВЫКЛ")" "$YOUTUBE_WS_MODE"
+    printf "  Ускорение:      %s\n" "$(get_flowoffload_status)"
+    printf "  Проверки:       YouTube+видео=%s | Discord+UDP=%s | Steam=%s\n" "$fin_yt" "$fin_dc" "$fin_steam"
 }
 
 # ==============================================================================
@@ -4107,7 +4476,8 @@ _eval_youtube_targets() {
 }
 
 fix_youtube_now() {
-    clear_screen
+    local no_clear="${1:-0}"
+    [ "$no_clear" != "1" ] && clear_screen
     if ! is_zapret2_installed; then
         printf "${C_RED}[!] zapret2 не установлен. Сначала запустите автонастройку (п. 1).${C_RESET}\n"
         return 1
@@ -4122,15 +4492,16 @@ fix_youtube_now() {
     fi
 
     printf "${C_BOLD}${C_CYAN}=== БЫСТРАЯ ПОЧИНКА YOUTUBE И ВИДЕОСЕРВЕРОВ (*.googlevideo.com) ===${C_RESET}\n"
-    printf "  Активная стратегия: ${C_CYAN}%s${C_RESET} | Текущий режим YouTube: ${C_CYAN}%s${C_RESET}\n\n" "$cur_strat" "$YOUTUBE_WS_MODE"
+    printf "  Активная стратегия: ${C_CYAN}%s${C_RESET} | Текущий режим YouTube: ${C_CYAN}%s${C_RESET} | Без ip_id=0: ${C_CYAN}%s${C_RESET}\n\n" \
+        "$cur_strat" "$YOUTUBE_WS_MODE" "$([ "${STRIP_IP_ID_ZERO:-0}" = "1" ] && echo "ВКЛ" || echo "ВЫКЛ")"
 
     printf "${C_CYAN}[*] Определяю живые видеосерверы *.googlevideo.com для вашего провайдера...${C_RESET}\n"
     local ggcs
     ggcs=$(_discover_live_ggc_hosts)
     printf "  Цели: www.youtube.com, youtubei, ytimg + %s\n\n" "$(printf "%s" "$ggcs" | tr '\n' ' ')"
 
-    local orig_mode="$YOUTUBE_WS_MODE"
-    local best_mode="" best_ok=-1 best_ms=999999
+    local orig_mode="$YOUTUBE_WS_MODE" orig_strip="${STRIP_IP_ID_ZERO:-0}"
+    local best_mode="" best_strip="$orig_strip" best_ok=-1 best_ms=999999
     local m modes="multisplit multidisorder hostfakesplit ws-hfs ws-disorder ws-fake disabled"
 
     printf "%-16s | %-6s | %-7s | %s\n" "Режим YouTube" "Итог" "Время" "Детали (YT API IMG GGC...)"
@@ -4153,14 +4524,34 @@ fix_youtube_now() {
             best_ok="$YT_OK"
             best_ms="$YT_MS"
             best_mode="$m"
+            best_strip="${STRIP_IP_ID_ZERO:-0}"
         fi
         if [ "$YT_OK" -eq "$YT_TOT" ] && [ "$YT_TOT" -ge 5 ]; then
             break
         fi
     done
 
+    # If :ip_id=zero stripping was OFF and video still didn't hit 100%, test clean multisplit WITH strip=1
+    if [ "$best_ok" -lt "$YT_TOT" ] && [ "${orig_strip}" != "1" ]; then
+        printf "${C_YELLOW}[*] Пробую убрать :ip_id=zero (возможно, провайдер начал его резать)...${C_RESET}\n"
+        STRIP_IP_ID_ZERO="1"
+        for m in multisplit multidisorder; do
+            YOUTUBE_WS_MODE="$m"
+            if convert_and_apply_bat "$cur_strat" 1 >/dev/null 2>&1; then
+                sleep 1
+                _eval_youtube_targets "$ggcs"
+                printf "%-16s | %2d/%-2d  | %5dms |%s (без ip_id=0)\n" "$m" "$YT_OK" "$YT_TOT" "$YT_MS" "$YT_DET"
+                if [ "$YT_OK" -gt "$best_ok" ] || { [ "$YT_OK" -eq "$best_ok" ] && [ "$YT_MS" -lt "$best_ms" ]; }; then
+                    best_ok="$YT_OK"; best_ms="$YT_MS"; best_mode="$m"; best_strip="1"
+                fi
+                [ "$YT_OK" -eq "$YT_TOT" ] && break
+            fi
+        done
+    fi
+
     if [ -z "$best_mode" ] || [ "$best_ok" -le 0 ]; then
         YOUTUBE_WS_MODE="$orig_mode"
+        STRIP_IP_ID_ZERO="$orig_strip"
         save_settings
         convert_and_apply_bat "$cur_strat" 1 >/dev/null 2>&1 || true
         printf "\n${C_RED}[!] Ни один профиль YouTube не ответил. Попробуйте «Собрать гибрид» или «blockcheck2».${C_RESET}\n"
@@ -4168,10 +4559,11 @@ fix_youtube_now() {
     fi
 
     YOUTUBE_WS_MODE="$best_mode"
+    STRIP_IP_ID_ZERO="$best_strip"
     save_settings
     convert_and_apply_bat "$cur_strat" 1 >/dev/null 2>&1
-    printf "\n${C_GREEN}[OK] YouTube починен! Включён режим '%s' (%d/%d, %d мс) на стратегии '%s'.${C_RESET}\n" \
-        "$best_mode" "$best_ok" "$YT_TOT" "$best_ms" "$cur_strat"
+    printf "\n${C_GREEN}[OK] YouTube починен! Включён режим '%s' (%d/%d, %d мс, без ip_id=0=%s) на стратегии '%s'.${C_RESET}\n" \
+        "$best_mode" "$best_ok" "$YT_TOT" "$best_ms" "$([ "$best_strip" = "1" ] && echo "ВКЛ" || echo "ВЫКЛ")" "$cur_strat"
     return 0
 }
 
@@ -4201,7 +4593,8 @@ _eval_discord_targets() {
 }
 
 fix_discord_now() {
-    clear_screen
+    local no_clear="${1:-0}"
+    [ "$no_clear" != "1" ] && clear_screen
     if ! is_zapret2_installed; then
         printf "${C_RED}[!] zapret2 не установлен. Сначала запустите автонастройку (п. 1).${C_RESET}\n"
         return 1
@@ -4274,15 +4667,14 @@ ${s}"
 
 fix_both_now() {
     clear_screen
-    printf "${C_BOLD}${C_CYAN}=== КОМПЛЕКСНАЯ ПОЧИНКА: DISCORD + YOUTUBE (ОБА) ===${C_RESET}\n\n"
+    printf "${C_BOLD}${C_CYAN}=== КОМПЛЕКСНАЯ ПОЧИНКА: DISCORD + YOUTUBE ===${C_RESET}\n\n"
     local rc_dc=0 rc_yt=0
-    fix_discord_now || rc_dc=$?
+    fix_discord_now 1 || rc_dc=$?
     echo ""
-    printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n"
+    printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n\n"
+    fix_youtube_now 1 || rc_yt=$?
     echo ""
-    fix_youtube_now || rc_yt=$?
-    echo ""
-    printf "${C_BOLD}${C_GREEN}=== ИТОГ КОМПЛЕКСНОЙ ПОЧИНКИ ===${C_RESET}\n"
+    printf "${C_BOLD}${C_GREEN}=== ИТОГ ПОЧИНКИ ===${C_RESET}\n"
     printf "  Стратегия:     %s\n" "$(get_current_strategy)"
     printf "  Режим YouTube: %s\n" "$YOUTUBE_WS_MODE"
     printf "  Статус:        Discord=%s | YouTube=%s\n" \
@@ -4291,15 +4683,39 @@ fix_both_now() {
     [ "$rc_dc" = "0" ] && [ "$rc_yt" = "0" ]
 }
 
+fix_all_now() {
+    clear_screen
+    printf "${C_BOLD}${C_CYAN}=== КОМПЛЕКСНАЯ ПОЧИНКА: DISCORD + YOUTUBE + STEAM (ВСЁ СРАЗУ) ===${C_RESET}\n\n"
+    local rc_dc=0 rc_yt=0 rc_st=0
+    fix_discord_now 1 || rc_dc=$?
+    echo ""
+    printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n\n"
+    fix_youtube_now 1 || rc_yt=$?
+    echo ""
+    printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n\n"
+    fix_steam_now 1 || rc_st=$?
+    echo ""
+    printf "${C_BOLD}${C_GREEN}=== ИТОГ КОМПЛЕКСНОЙ ПОЧИНКИ ===${C_RESET}\n"
+    printf "  Стратегия:     %s\n" "$(get_current_strategy)"
+    printf "  Видео YouTube: %s | Без :ip_id=zero: %s\n" "$YOUTUBE_WS_MODE" "$([ "${STRIP_IP_ID_ZERO:-0}" = "1" ] && echo "ВКЛ" || echo "ВЫКЛ")"
+    printf "  Статус:        Discord=%s | YouTube=%s | Steam=%s (%s/%s)\n" \
+        "$([ "$rc_dc" = "0" ] && echo "OK" || echo "WARN")" \
+        "$([ "$rc_yt" = "0" ] && echo "OK" || echo "WARN")" \
+        "$([ "$rc_st" = "0" ] && echo "OK" || echo "WARN")" \
+        "${STEAM_LAST_OK:-0}" "${STEAM_LAST_TOT:-11}"
+    [ "$rc_dc" = "0" ] && [ "$rc_yt" = "0" ] && [ "$rc_st" = "0" ]
+}
+
 menu_quick_fix() {
     while true; do
         clear_screen
-        printf "${C_BOLD}${C_CYAN}=== БЫСТРАЯ ПОЧИНКА: YOUTUBE / DISCORD / ОБА ===${C_RESET}\n"
-        printf "  Стратегия: ${C_CYAN}%s${C_RESET} | Видео YouTube: ${C_CYAN}%s${C_RESET}\n\n" \
-            "$(get_current_strategy)" "$YOUTUBE_WS_MODE"
+        printf "${C_BOLD}${C_CYAN}=== БЫСТРАЯ ПОЧИНКА: YOUTUBE / DISCORD / STEAM / ВСЁ ===${C_RESET}\n"
+        printf "  Стратегия: ${C_CYAN}%s${C_RESET} | Видео YouTube: ${C_CYAN}%s${C_RESET} | Без ip_id=0: ${C_CYAN}%s${C_RESET}\n\n" \
+            "$(get_current_strategy)" "$YOUTUBE_WS_MODE" "$([ "${STRIP_IP_ID_ZERO:-0}" = "1" ] && echo "ВКЛ" || echo "ВЫКЛ")"
         printf "  ${C_GREEN}1. Починить видео YouTube${C_RESET} (подбор рабочего обхода видеосерверов + проверка)\n"
         printf "  ${C_CYAN}2. Починить Discord${C_RESET} (сайт, картинки, файлы и голосовой чат UDP)\n"
-        printf "  ${C_YELLOW}3. Починить ОБА: YouTube + Discord${C_RESET} (восстановить всё сразу)\n"
+        printf "  ${C_CYAN}3. Починить Steam${C_RESET} (магазин, профили, CDN — автоподбор обхода и исключений)\n"
+        printf "  ${C_YELLOW}4. Починить ВСЁ сразу${C_RESET} (YouTube + Discord + Steam)\n"
         echo "  0. Назад"
         printf "\nВыбор: "
         local ch=""
@@ -4307,7 +4723,8 @@ menu_quick_fix() {
         case "$ch" in
             1) fix_youtube_now; pause ;;
             2) fix_discord_now; pause ;;
-            3) fix_both_now; pause ;;
+            3) fix_steam_now; pause ;;
+            4) fix_all_now; pause ;;
             0|"") break ;;
         esac
     done
@@ -4319,19 +4736,19 @@ menu_quick_fix() {
 menu_tests_and_diagnostics() {
     while true; do
         clear_screen
-        printf "${C_BOLD}${C_CYAN}=== ПРОВЕРКА РАБОТЫ И СБОРКА СВОЕЙ СТРАТЕГИИ ===${C_RESET}\n"
+        printf "${C_BOLD}${C_CYAN}=== ПРОВЕРКА РАБОТЫ, STEAM, ФЛАГИ И СБОРКА ГИБРИДА ===${C_RESET}\n"
         printf "  Стратегия: ${C_CYAN}%s${C_RESET} | Игры: ${C_CYAN}%s(%s)${C_RESET} | YouTube: ${C_CYAN}%s${C_RESET}\n\n" \
             "$(get_current_strategy)" "$GAME_FILTER_MODE" "${GAME_UDP_STRATEGY:-flowseal}" "$YOUTUBE_WS_MODE"
 
         echo "  1. Проверить стратегии Flowseal (быстрый тест: YouTube + видео + Discord + UDP + сайты)"
         printf "  ${C_CYAN}2. Собрать СВОЮ гибридную стратегию (лучшее для YouTube, Discord и сайтов)${C_RESET}\n"
-        echo "  3. Проверить игры и голос (серверы Европы, порты, UDP-пакеты, пинг)"
+        printf "  ${C_GREEN}3. Проверить и починить Steam (автоподбор обход/исключения для 11 доменов)${C_RESET}\n"
         echo "  4. Проверить Google и видеосерверы YouTube (*.googlevideo.com)"
-        echo "  5. Проверить конкретный сайт или IP (напрямую или нужен обход)"
-        echo "  6. Диагностика роутера (поиск конфликтов, ускорение, память)"
-        echo "  7. Автоподбор настроек для игр"
-        printf "  ${C_YELLOW}8. [Расширенное] Автоподбор под провайдера (blockcheck2)${C_RESET}\n"
-        printf "  ${C_YELLOW}9. [Расширенное] Пробить свой сайт или IP через blockcheck2${C_RESET}\n"
+        echo "  5. Проверить игры и голос (серверы Европы, порты, UDP-пакеты, пинг)"
+        printf "  ${C_YELLOW}6. Проверить флаги провайдера (:ip_id=zero и wssize — A/B тест)${C_RESET}\n"
+        echo "  7. Проверить конкретный сайт или IP (напрямую или нужен обход)"
+        echo "  8. Диагностика роутера (конфликты, ускорение, память) / 9. Автоподбор игр"
+        printf "  ${C_YELLOW}10. [Расширенное] Подбор под провайдера (blockcheck2) / 11. Пробив своего адреса${C_RESET}\n"
         echo "  0. Назад"
         printf "\nВыбор: "
         local ch=""
@@ -4339,7 +4756,9 @@ menu_tests_and_diagnostics() {
         case "$ch" in
             1) run_benchmark_menu ;;
             2) menu_hybrid_builder ;;
-            3)
+            3) fix_steam_now; pause ;;
+            4) clear_screen; run_google_check; pause ;;
+            5)
                 clear_screen
                 printf "${C_BOLD}Выполняю проверку игр и UDP-пакетов...${C_RESET}\n\n"
                 run_games_check 0
@@ -4348,12 +4767,12 @@ menu_tests_and_diagnostics() {
                 fi
                 pause
                 ;;
-            4) clear_screen; run_google_check; pause ;;
-            5) menu_probe_target ;;
-            6) run_diagnostics; pause ;;
-            7) auto_tune_game_filter; pause ;;
-            8) menu_blockcheck2_builder ;;
-            9) menu_blockcheck2_target ;;
+            6) probe_dpi_flags; pause ;;
+            7) menu_probe_target ;;
+            8) run_diagnostics; pause ;;
+            9) auto_tune_game_filter; pause ;;
+            10) menu_blockcheck2_builder ;;
+            11) menu_blockcheck2_target ;;
             0|"") break ;;
         esac
     done
@@ -4365,9 +4784,9 @@ menu_tests_and_diagnostics() {
 menu_settings() {
     while true; do
         clear_screen
-        local dbg_state="ВЫКЛ" strip_state="ВКЛ"
+        local dbg_state="ВЫКЛ" strip_state="ВЫКЛ (как в .bat)"
         [ "$(get_debug_log_enabled)" = "1" ] && dbg_state="ВКЛ"
-        [ "${STRIP_IP_ID_ZERO:-1}" != "1" ] && strip_state="ВЫКЛ"
+        [ "${STRIP_IP_ID_ZERO:-0}" = "1" ] && strip_state="ВКЛ (убирается)"
 
         printf "${C_BOLD}${C_CYAN}=== НАСТРОЙКИ ОБХОДА И УСКОРЕНИЯ ===${C_RESET}\n"
         printf "${C_GRAY}(все изменения автоматически применяются к zapret2)${C_RESET}\n\n"
@@ -4375,7 +4794,7 @@ menu_settings() {
         printf "  2. Обход для игр (игровые порты)           [%s]\n" "$GAME_FILTER_MODE"
         printf "  3. Режим UDP-пакетов для игр               [%s]\n" "${GAME_UDP_STRATEGY:-flowseal}"
         printf "  4. Какие сайты и IP обходить               [%s]\n" "$IPSET_MODE"
-        printf "  5. Убирать :ip_id=zero (защита от ТСПУ)    [%s]\n" "$strip_state"
+        printf "  5. Флаг :ip_id=zero (автопроверка/обрезка) [%s]\n" "$strip_state"
         printf "  6. Дальность фейк-пакетов (TTL)            [%s]\n" "$(get_ttl_label)"
         printf "  7. Ускорение интернета (Flow Offloading)   [%s]\n" "$(get_flowoffload_status)"
         printf "  8. Журнал отладки (Debug-лог для LuCI)     [%s]\n" "$dbg_state"
@@ -4387,7 +4806,7 @@ menu_settings() {
             1)
                 echo ""
                 echo "  Как обходить видеосерверы YouTube (*.googlevideo.com):"
-                echo "    1) multisplit    — Рекомендуется (быстрый, без ip_id=zero, работает на ПК/ТВ/телефоне)"
+                echo "    1) multisplit    — Рекомендуется (быстрый, работает на ПК/ТВ/телефоне)"
                 echo "    2) multidisorder — Альтернативный чистый режим без ip_id=zero и wssize"
                 echo "    3) hostfakesplit — Подмена домена без сжатия окна"
                 echo "    4) ws-hfs        — Усиленный (RFC 7323 wssize + hostfakesplit)"
@@ -4447,12 +4866,18 @@ menu_settings() {
                 esac
                 ;;
             5)
-                if [ "${STRIP_IP_ID_ZERO:-1}" = "1" ]; then
-                    STRIP_IP_ID_ZERO="0"
-                else
-                    STRIP_IP_ID_ZERO="1"
-                fi
-                silent_reapply_zapret2
+                echo ""
+                echo "  Управление флагом :ip_id=zero (и проверка wssize):"
+                echo "    1) Автопроверка провайдера сейчас (сначала проверит, режет ли провайдер)"
+                echo "    2) Всегда убирать :ip_id=zero (ВКЛ — если провайдер его режет)"
+                echo "    3) Не трогать :ip_id=zero (ВЫКЛ — оставить как в оригинале Flowseal)"
+                printf "  Выбор: "
+                ask_input sub
+                case "$sub" in
+                    1) probe_dpi_flags; pause ;;
+                    2) STRIP_IP_ID_ZERO="1"; silent_reapply_zapret2 ;;
+                    3) STRIP_IP_ID_ZERO="0"; silent_reapply_zapret2 ;;
+                esac
                 ;;
             6)
                 echo ""
@@ -4668,17 +5093,17 @@ show_menu() {
         printf "  Offloading:  %s\n" "$(get_flowoffload_status)"
         printf "  Параметры:   YouTube=%s | Игры=%s(%s) | IP=%s | Без ip_id=0:%s | TTL=%s\n" \
             "$YOUTUBE_WS_MODE" "$GAME_FILTER_MODE" "${GAME_UDP_STRATEGY:-flowseal}" "$IPSET_MODE" \
-            "$([ "${STRIP_IP_ID_ZERO:-1}" = "1" ] && echo "ВКЛ" || echo "ВЫКЛ")" "$TTL_MODE"
+            "$([ "${STRIP_IP_ID_ZERO:-0}" = "1" ] && echo "ВКЛ" || echo "ВЫКЛ")" "$TTL_MODE"
         if [ "$(get_debug_log_enabled)" = "1" ]; then
             printf "  Отладка:     ${C_YELLOW}Debug-лог ВКЛ (отключите после проверки в п.5 -> п.8)${C_RESET}\n"
         fi
         print_quick_warnings
         printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n"
 
-        printf "  ${C_GREEN}1. Автонастройка в 1 клик (поставить всё и подобрать лучшую)${C_RESET}\n"
-        printf "  ${C_YELLOW}2. Починить YouTube / Discord / Оба (быстрое восстановление)${C_RESET}\n"
+        printf "  ${C_GREEN}1. Автонастройка в 1 клик (гибрид + тест флагов + YouTube/Discord/Steam)${C_RESET}\n"
+        printf "  ${C_YELLOW}2. Починить YouTube / Discord / Steam / Всё (быстрое восстановление)${C_RESET}\n"
         echo "  3. Выбрать стратегию вручную (Flowseal или своя гибридная)"
-        echo "  4. Проверка работы и сборка своей стратегии (видео, UDP, гибрид)"
+        echo "  4. Проверка работы, Steam, флаги провайдера и сборка гибрида"
         echo "  5. Настройки обхода (видео YouTube, игры, сайты, защита пакетов)"
         echo "  6. Мои сайты и IP (добавить в обход или в исключения)"
         echo "  7. Обновления, бэкап и управление zapret2"
@@ -4714,10 +5139,13 @@ case "${1:-}" in
         echo "z2flow v${Z2FLOW_VERSION} — Flowseal -> OpenWrt zapret2 Manager"
         echo "Использование: z2flow [опция]"
         echo "  (без аргументов)          интерактивное меню"
-        echo "  --auto                    автоматическая настройка в 1 клик"
+        echo "  --auto                    автонастройка в 1 клик (гибрид + флаги + YT/DC/Steam)"
         echo "  --fix-youtube             быстрая починка YouTube (*.googlevideo.com)"
         echo "  --fix-discord             быстрая починка Discord (Web/CDN/Файлы/Голос)"
+        echo "  --fix-steam               проверка и автопочинка Steam (11 доменов: обход/исключения)"
         echo "  --fix-both                комплексная починка YouTube + Discord"
+        echo "  --fix-all                 комплексная починка YouTube + Discord + Steam"
+        echo "  --probe-flags             автопроверка флагов провайдера (:ip_id=zero и wssize)"
         echo "  --apply <стратегия.bat>   применить указанную стратегию"
         echo "  --list                    список доступных стратегий"
         echo "  --hybrid [quick|full]     собрать свою гибридную стратегию"
@@ -4733,7 +5161,10 @@ case "${1:-}" in
     --auto)               auto_setup_all ;;
     --fix-youtube)        fix_youtube_now ;;
     --fix-discord)        fix_discord_now ;;
+    --fix-steam)          fix_steam_now ;;
     --fix-both)           fix_both_now ;;
+    --fix-all)            fix_all_now ;;
+    --probe-flags)        probe_dpi_flags ;;
     --hybrid)             run_hybrid_cli "${2:-quick}" ;;
     --blockcheck2)        run_blockcheck2_builder "${2:-fast}" 0 "${3:-keep}" ;;
     --blockcheck2-target) run_blockcheck2_target "${2:-}" "${3:-fast}" 0 ;;
@@ -4760,7 +5191,7 @@ case "${1:-}" in
         echo "strategy=$(get_current_strategy)"
         echo "offload=$(get_flowoffload_status)"
         echo "youtube_mode=${YOUTUBE_WS_MODE}"
-        echo "strip_ip_id_zero=${STRIP_IP_ID_ZERO:-1}"
+        echo "strip_ip_id_zero=${STRIP_IP_ID_ZERO:-0}"
         echo "ttl_mode=${TTL_MODE}"
         echo "debug_log=$(get_debug_log_enabled)"
         ;;
