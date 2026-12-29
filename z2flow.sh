@@ -1,10 +1,10 @@
 #!/bin/sh
-# z2flow v2.14 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
+# z2flow v2.15 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
 # Works on OpenWrt BusyBox ash (apk & opkg), zero GitHub API rate-limit issues, no Python/jq required.
 
 set -u
 
-Z2FLOW_VERSION="2.14"
+Z2FLOW_VERSION="2.15"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 USER_EXCLUDE_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/zapret-hosts-user-exclude.txt"
 
@@ -55,7 +55,8 @@ GAME_TCP_RANGE="1024-65535"
 GAME_UDP_RANGE="1024-65535"
 GAME_UDP_STRATEGY="flowseal"    # flowseal (default .bat) | quic_ttl3 (quic_4pda+ACTIVE_GAME ttl=3) | stun_d2 (legacy stun.bin + -d2)
 IPSET_MODE="any"                # any | loaded | none
-YOUTUBE_WS_MODE="multidisorder" # multidisorder | multisplit | hostfakesplit | ws-hfs | ws-disorder | ws-disorder2 | ws-fake | disabled
+YOUTUBE_WS_MODE="multisplit"    # multisplit | multidisorder | hostfakesplit | ws-hfs | ws-disorder | ws-disorder2 | ws-fake | disabled
+STRIP_IP_ID_ZERO="1"            # 1 = strip :ip_id=zero from all desync rules (ISP DPI blocks ip_id=zero on video/CDN)
 TTL_MODE="ttl5"                 # ttl5 | autottl | custom | off
 TTL_CUSTOM="5"
 ACTIVE_STRATEGY=""
@@ -149,6 +150,7 @@ GAME_UDP_RANGE='${GAME_UDP_RANGE}'
 GAME_UDP_STRATEGY='${GAME_UDP_STRATEGY}'
 IPSET_MODE='${IPSET_MODE}'
 YOUTUBE_WS_MODE='${YOUTUBE_WS_MODE}'
+STRIP_IP_ID_ZERO='${STRIP_IP_ID_ZERO:-1}'
 TTL_MODE='${TTL_MODE}'
 TTL_CUSTOM='${TTL_CUSTOM}'
 ACTIVE_STRATEGY='${ACTIVE_STRATEGY}'
@@ -1043,6 +1045,7 @@ ${ws_tail}
         -v gf_udp="$gf_udp" \
         -v game_udp_strat="${GAME_UDP_STRATEGY:-flowseal}" \
         -v ipset_mode="$IPSET_MODE" \
+        -v strip_ipid="${STRIP_IP_ID_ZERO:-1}" \
         -v yws_mode="$YOUTUBE_WS_MODE" \
         -v yws_opts="$yws_opts" \
         -v yws_profile="$yws_profile" \
@@ -1127,7 +1130,14 @@ ${ws_tail}
         }
 
         if ($0 == "%YoutubeWSProfile%") {
-            if (yws_profile != "") print yws_profile
+            if (yws_profile != "") {
+                yp = yws_profile
+                if (strip_ipid == 1) {
+                    gsub(/:ip_id=zero/, "", yp)
+                    gsub(/ip_id=zero:/, "", yp)
+                }
+                print yp
+            }
             reset_profile_state()
             next
         }
@@ -1243,6 +1253,11 @@ ${ws_tail}
                     $0 = $0 ":ip_autottl=-2,3-20"
                 }
             }
+        }
+
+        if (is_bc2 == "0" && strip_ipid == "1" && $0 ~ /--lua-desync=/) {
+            gsub(/:ip_id=zero/, "")
+            gsub(/ip_id=zero:/, "")
         }
 
         if (in_dtls) {
@@ -1452,16 +1467,29 @@ EOF
     return 0
 }
 
+BENCH_GGC_HOST=""
+
+_init_bench_ggc_host() {
+    [ -n "$BENCH_GGC_HOST" ] && return 0
+    local found=""
+    if command -v curl >/dev/null 2>&1; then
+        found=$(curl -4 -sSL --connect-timeout 3 --max-time 8 "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 2>/dev/null \
+            | grep -oE 'rr[0-9]+---sn-[a-z0-9-]+\.googlevideo\.com' | head -n 1)
+    fi
+    BENCH_GGC_HOST="${found:-rr1---sn-4g5ednsz.googlevideo.com}"
+}
+
 eval_one_strategy() {
-    # Evaluates 9 targets and records per-category scores + latencies for Hybrid assembly:
-    # - YT group  (max 2): YT, IMG
-    # - DC group  (max 3): DC, CDN, FIL
+    # Evaluates 11 targets (including live YouTube video GGC + UDP voice/game packets) for Hybrid assembly:
+    # - YT group  (max 3): YT, IMG, VID (*.googlevideo.com)
+    # - DC group  (max 4): DC, CDN, FIL, UDP (STUN 3478/19302)
     # - WEB group (max 4): CF-87K, PW-25K, EU-DC, RU
     local strat="$1"
     local ok=0 total_ms=0 detail=""
     local yt_ok=0 yt_ms=0 dc_ok=0 dc_ms=0 web_ok=0 web_ms=0
+    local ggc_host="${BENCH_GGC_HOST:-rr1---sn-4g5ednsz.googlevideo.com}"
 
-    # --- Group 1: YouTube & Google ---
+    # --- Group 1: YouTube Web + Images + Live Video Server (*.googlevideo.com) ---
     if test_one_url "https://www.youtube.com" 10000; then
         ok=$((ok+1)); yt_ok=$((yt_ok+1)); detail="${detail}YT+ "
         total_ms=$((total_ms + LAST_TEST_MS)); yt_ms=$((yt_ms + LAST_TEST_MS))
@@ -1476,7 +1504,14 @@ eval_one_strategy() {
         detail="${detail}IMG- "; total_ms=$((total_ms + 4000)); yt_ms=$((yt_ms + 4000))
     fi
 
-    # --- Group 2: Discord (Web + CDN + File Uploads) ---
+    if test_one_url "https://${ggc_host}/generate_204" 0; then
+        ok=$((ok+1)); yt_ok=$((yt_ok+1)); detail="${detail}VID+ "
+        total_ms=$((total_ms + LAST_TEST_MS)); yt_ms=$((yt_ms + LAST_TEST_MS))
+    else
+        detail="${detail}VID- "; total_ms=$((total_ms + 4000)); yt_ms=$((yt_ms + 4000))
+    fi
+
+    # --- Group 2: Discord (Web + CDN + File Uploads + Voice/Game UDP Packets) ---
     if test_one_url "https://discord.com" 10000; then
         ok=$((ok+1)); dc_ok=$((dc_ok+1)); detail="${detail}DC+ "
         total_ms=$((total_ms + LAST_TEST_MS)); dc_ms=$((dc_ms + LAST_TEST_MS))
@@ -1496,6 +1531,13 @@ eval_one_strategy() {
         total_ms=$((total_ms + LAST_TEST_MS)); dc_ms=$((dc_ms + LAST_TEST_MS))
     else
         detail="${detail}FIL- "; total_ms=$((total_ms + 4000)); dc_ms=$((dc_ms + 4000))
+    fi
+
+    if test_udp_stun; then
+        ok=$((ok+1)); dc_ok=$((dc_ok+1)); detail="${detail}UDP+ "
+        total_ms=$((total_ms + LAST_TEST_MS)); dc_ms=$((dc_ms + LAST_TEST_MS))
+    else
+        detail="${detail}UDP- "; total_ms=$((total_ms + 2000)); dc_ms=$((dc_ms + 2000))
     fi
 
     # --- Group 3: General Websites, CDN >16KB (Cloudflare + Hetzner), EU & RU ---
@@ -1537,12 +1579,12 @@ eval_one_strategy() {
     local sort_key=$((ok * 1000000 - total_ms))
     [ "$sort_key" -lt 0 ] && sort_key=0
 
-    if [ "$ok" -ge 8 ]; then
-        printf "%-34s | ${C_GREEN}%d / 9 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
-    elif [ "$ok" -ge 6 ]; then
-        printf "%-34s | ${C_YELLOW}%d / 9 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
+    if [ "$ok" -ge 10 ]; then
+        printf "%-34s | ${C_GREEN}%2d/11 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
+    elif [ "$ok" -ge 7 ]; then
+        printf "%-34s | ${C_YELLOW}%2d/11 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
     else
-        printf "%-34s | ${C_RED}%d / 9 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
+        printf "%-34s | ${C_RED}%2d/11 ${C_RESET} | %5dms | %s\n" "$strat" "$ok" "$total_ms" "$detail" >&2
     fi
 
     printf "%08d|%d|%d|%s|%s|%d|%d|%d|%d|%d|%d\n" \
@@ -1731,9 +1773,9 @@ select_category_winners() {
             dc_k = dc_ok * 100000000 + tot_ok * 150000 - dc_ms * 100
             wb_k = wb_ok * 100000000 + tot_ok * 150000 - wb_ms * 100
 
-            if (yt_st == "" || yt_k > best_yt_k) { best_yt_k = yt_k; yt_st = st; yt_inf = yt_ok "/2, " yt_ms " мс, общий " tot_ok "/9" }
-            if (dc_st == "" || dc_k > best_dc_k) { best_dc_k = dc_k; dc_st = st; dc_inf = dc_ok "/3, " dc_ms " мс, общий " tot_ok "/9" }
-            if (wb_st == "" || wb_k > best_wb_k) { best_wb_k = wb_k; wb_st = st; wb_inf = wb_ok "/4, " wb_ms " мс, общий " tot_ok "/9" }
+            if (yt_st == "" || yt_k > best_yt_k) { best_yt_k = yt_k; yt_st = st; yt_inf = yt_ok "/3, " yt_ms " мс, общий " tot_ok "/11" }
+            if (dc_st == "" || dc_k > best_dc_k) { best_dc_k = dc_k; dc_st = st; dc_inf = dc_ok "/4, " dc_ms " мс, общий " tot_ok "/11" }
+            if (wb_st == "" || wb_k > best_wb_k) { best_wb_k = wb_k; wb_st = st; wb_inf = wb_ok "/4, " wb_ms " мс, общий " tot_ok "/11" }
         }
         END {
             printf "%s|%s\n%s|%s\n%s|%s\n", yt_st, yt_inf, dc_st, dc_inf, wb_st, wb_inf
@@ -1778,7 +1820,7 @@ assemble_and_test_hybrid() {
         return 1
     fi
 
-    printf "${C_CYAN}[*] Проверяю собранную гибридную стратегию на всех 9 целях...${C_RESET}\n"
+    printf "${C_CYAN}[*] Проверяю собранную гибридную стратегию на всех 11 целях (включая видео YouTube и UDP)...${C_RESET}\n"
     if ! convert_and_apply_bat "$HYBRID_STRAT_NAME" 1; then
         printf "${C_RED}[!] nfqws2 не запустился на собранном гибриде.${C_RESET}\n"
         return 1
@@ -1794,10 +1836,10 @@ assemble_and_test_hybrid() {
 
     # Self-healing check: if hybrid regressed below top single strategy on any block, replace regressed block and re-verify
     if [ -n "$top_st" ] && [ "${h_sc:-0}" -lt "${top_sc:-0}" ] 2>/dev/null; then
-        printf "${C_YELLOW}[*] Довожу гибрид до максимума (%s/9 -> %s/9): заменяю просевший блок на '%s'...${C_RESET}\n" \
+        printf "${C_YELLOW}[*] Довожу гибрид до максимума (%s/11 -> %s/11): заменяю просевший блок на '%s'...${C_RESET}\n" \
             "$h_sc" "$top_sc" "$top_st"
-        [ "${h_yt:-0}" -lt 2 ] 2>/dev/null && HYB_YT_STRAT="$top_st"
-        [ "${h_dc:-0}" -lt 3 ] 2>/dev/null && HYB_DC_STRAT="$top_st"
+        [ "${h_yt:-0}" -lt 3 ] 2>/dev/null && HYB_YT_STRAT="$top_st"
+        [ "${h_dc:-0}" -lt 4 ] 2>/dev/null && HYB_DC_STRAT="$top_st"
         [ "${h_wb:-0}" -lt 4 ] 2>/dev/null && HYB_WEB_STRAT="$top_st"
         if generate_hybrid_bat "$HYB_YT_STRAT" "$HYB_DC_STRAT" "$HYB_WEB_STRAT" && convert_and_apply_bat "$HYBRID_STRAT_NAME" 1; then
             h_row=$(eval_one_strategy "$HYBRID_STRAT_NAME")
@@ -1810,12 +1852,12 @@ assemble_and_test_hybrid() {
     if [ "$auto_apply" = "1" ]; then
         ACTIVE_STRATEGY="$HYBRID_STRAT_NAME"
         save_settings
-        printf "${C_GREEN}[OK] Ваша гибридная стратегия '%s' (%s/9, %s мс) сохранена и активирована!${C_RESET}\n" \
+        printf "${C_GREEN}[OK] Ваша гибридная стратегия '%s' (%s/11, %s мс) сохранена и активирована!${C_RESET}\n" \
             "$HYBRID_STRAT_NAME" "$h_sc" "$h_ms"
         return 0
     fi
 
-    printf "Оставить активной собранную гибридную стратегию (%s/9, %s мс)? [Y/n]: " "$h_sc" "$h_ms"
+    printf "Оставить активной собранную гибридную стратегию (%s/11, %s мс)? [Y/n]: " "$h_sc" "$h_ms"
     local yn=""
     ask_input yn
     if is_no "$yn"; then
@@ -1845,8 +1887,9 @@ write_quick_bench_list() {
 }
 
 run_bench_batch() {
-    local in_list="$1" res_file="$2" skip_list="${3:-}" stop_on_9="${4:-0}"
+    local in_list="$1" res_file="$2" skip_list="${3:-}" stop_on_11="${4:-0}"
     local strat row
+    _init_bench_ggc_host
     while IFS= read -r strat; do
         [ -z "$strat" ] && continue
         case "$strat" in custom*) continue ;; esac
@@ -1860,17 +1903,19 @@ run_bench_batch() {
         fi
         row=$(eval_one_strategy "$strat")
         printf "%s\n" "$row" >> "$res_file"
-        if [ "$stop_on_9" = "1" ] && [ "$(printf "%s" "$row" | cut -d'|' -f2)" -eq 9 ]; then
+        if [ "$stop_on_11" = "1" ] && [ "$(printf "%s" "$row" | cut -d'|' -f2)" -eq 11 ]; then
             break
         fi
     done < "$in_list"
 }
 
 print_bench_header() {
+    _init_bench_ggc_host
     print_quick_warnings
-    printf "${C_CYAN}Цели (9 шт.): YT, IMG, Discord, CDN, Files, CF-87K, PortWatch, EU-DC, Ya.ru${C_RESET}\n"
+    printf "${C_CYAN}Цели (11 шт.): YT, IMG, VID(видео GGC), DC, CDN, FIL, UDP(голос/игры), CF-87K, PW, EU, RU${C_RESET}\n"
+    printf "${C_GRAY}  Видеосервер теста (VID): %s${C_RESET}\n" "$BENCH_GGC_HOST"
     printf "%-34s | %-6s | %-7s | %s\n" "Стратегия" "Итог" "Время" "Детали"
-    printf -- "-----------------------------------+--------+---------+----------------------------------------------\n"
+    printf -- "-----------------------------------+--------+---------+---------------------------------------------------------\n"
 }
 
 run_benchmark_menu() {
@@ -1916,7 +1961,7 @@ run_benchmark_menu() {
     echo ""
     printf "${C_BOLD}=== РЕЙТИНГ СТРАТЕГИЙ (С УЧЁТОМ СКОРОСТИ ОТКЛИКА) ===${C_RESET}\n"
     head -n 10 "$sorted_file" | while IFS='|' read -r _sk sc ms st dt _rest; do
-        printf "  ${C_GREEN}%s/9${C_RESET} (%5dms)  %-34s  %s\n" "$sc" "$ms" "$st" "$dt"
+        printf "  ${C_GREEN}%2s/11${C_RESET} (%5dms)  %-34s  %s\n" "$sc" "$ms" "$st" "$dt"
     done
 
     local best_score best_ms best_strat act=""
@@ -1935,7 +1980,7 @@ run_benchmark_menu() {
     echo ""
     if [ -n "$best_strat" ] && [ "${best_score:-0}" -gt 0 ] 2>/dev/null; then
         printf "${C_BOLD}Что применить?${C_RESET}\n"
-        printf "  ${C_GREEN}1. Лучшую готовую стратегию: %s (%s/9, %s мс)${C_RESET}\n" "$best_strat" "$best_score" "$best_ms"
+        printf "  ${C_GREEN}1. Лучшую готовую стратегию: %s (%s/11, %s мс)${C_RESET}\n" "$best_strat" "$best_score" "$best_ms"
         printf "  ${C_CYAN}2. Собрать и применить СВОЮ гибридную стратегию из лучших блоков [%s]${C_RESET}\n" "$HYBRID_STRAT_NAME"
         echo "  0. Отмена (вернуть предыдущую конфигурацию)"
         printf "Выбор [1/2/0, Enter=1]: "
@@ -2899,7 +2944,7 @@ run_blockcheck2_builder() {
             rm -f "$saved_uci"
             ACTIVE_STRATEGY="$BC2_STRAT_NAME"
             save_settings
-            printf "${C_GREEN}[OK] '%s' оставлена активной (GameFilter=all, IPSet=any)! Старые стратегии доступны в п.2.${C_RESET}\n" "$BC2_STRAT_NAME"
+            printf "${C_GREEN}[OK] '%s' оставлена активной (GameFilter=all, IPSet=any)! Старые стратегии доступны в п.3.${C_RESET}\n" "$BC2_STRAT_NAME"
             return 0
         fi
         GAME_FILTER_MODE="$saved_gf"
@@ -2907,7 +2952,7 @@ run_blockcheck2_builder() {
         ACTIVE_STRATEGY="$saved_strat"
         save_settings
         restore_zapret2_uci "$saved_uci" "$was_running"
-        printf "${C_YELLOW}[*] '%s' сохранена в списке (п.2), активной оставлена '%s'.${C_RESET}\n" "$BC2_STRAT_NAME" "${saved_strat:-предыдущая}"
+        printf "${C_YELLOW}[*] '%s' сохранена в списке (п.3), активной оставлена '%s'.${C_RESET}\n" "$BC2_STRAT_NAME" "${saved_strat:-предыдущая}"
         return 0
     fi
 
@@ -2922,7 +2967,7 @@ run_blockcheck2_builder() {
         ACTIVE_STRATEGY="$saved_strat"
         save_settings
         restore_zapret2_uci "$saved_uci" "$was_running"
-        printf "${C_YELLOW}[*] '%s' сохранена в списке (п.2), восстановлена активная '%s'.${C_RESET}\n" "$BC2_STRAT_NAME" "${saved_strat:-предыдущая}"
+        printf "${C_YELLOW}[*] '%s' сохранена в списке (п.3), восстановлена активная '%s'.${C_RESET}\n" "$BC2_STRAT_NAME" "${saved_strat:-предыдущая}"
     fi
 }
 
@@ -3987,8 +4032,8 @@ auto_setup_all() {
     best_ms=$(head -n 1 "$sorted_file" | cut -d'|' -f3)
     best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f4)
 
-    if [ "${best_score:-0}" -lt 8 ] 2>/dev/null; then
-        printf "\n${C_YELLOW}[*] В быстром наборе лучший результат %s/9 — проверяю остальные стратегии...${C_RESET}\n" "${best_score:-0}"
+    if [ "${best_score:-0}" -lt 10 ] 2>/dev/null; then
+        printf "\n${C_YELLOW}[*] В быстром наборе лучший результат %s/11 — проверяю остальные стратегии...${C_RESET}\n" "${best_score:-0}"
         grep '^general' "$list_file" > "${CACHE_DIR}/all_general.list"
         run_bench_batch "${CACHE_DIR}/all_general.list" "$results_file" "$test_list" 1
         sort -nr "$results_file" > "$sorted_file"
@@ -3997,10 +4042,10 @@ auto_setup_all() {
         best_strat=$(head -n 1 "$sorted_file" | cut -d'|' -f4)
     fi
 
-    # If no single strategy hit 9/9, try assembling a Hybrid strategy from the best per-service winners!
-    if [ "${best_score:-0}" -lt 9 ] 2>/dev/null && select_category_winners "$sorted_file"; then
+    # If no single strategy hit 11/11, try assembling a Hybrid strategy from the best per-service winners!
+    if [ "${best_score:-0}" -lt 11 ] 2>/dev/null && select_category_winners "$sorted_file"; then
         if [ "$HYB_YT_STRAT" != "$HYB_DC_STRAT" ] || [ "$HYB_DC_STRAT" != "$HYB_WEB_STRAT" ]; then
-            printf "\n${C_CYAN}[*] Ни одна одиночная не выбила 9/9 — пробую собрать гибрид из лучших блоков...${C_RESET}\n"
+            printf "\n${C_CYAN}[*] Ни одна одиночная не выбила 11/11 — пробую собрать гибрид из лучших блоков...${C_RESET}\n"
             if generate_hybrid_bat "$HYB_YT_STRAT" "$HYB_DC_STRAT" "$HYB_WEB_STRAT" && convert_and_apply_bat "$HYBRID_STRAT_NAME" 1; then
                 local h_row h_sc h_ms
                 h_row=$(eval_one_strategy "$HYBRID_STRAT_NAME")
@@ -4020,7 +4065,7 @@ auto_setup_all() {
         convert_and_apply_bat "$best_strat" 0
         printf "\n${C_BOLD}${C_GREEN}=== АВТОНАСТРОЙКА ЗАВЕРШЕНА ===${C_RESET}\n"
         printf "  zapret2:    %s\n" "$(get_zapret2_version)"
-        printf "  Стратегия:  %s (%s/9, %s мс)\n" "$best_strat" "$best_score" "$best_ms"
+        printf "  Стратегия:  %s (%s/11, %s мс)\n" "$best_strat" "$best_score" "$best_ms"
         printf "  Offloading: %s\n" "$(get_flowoffload_status)"
     else
         printf "${C_RED}[!] Не удалось подобрать стратегию.${C_RESET}\n"
@@ -4033,7 +4078,7 @@ auto_setup_all() {
 _discover_live_ggc_hosts() {
     local found=""
     if command -v curl >/dev/null 2>&1; then
-        found=$(curl -4 -sS --connect-timeout 3 --max-time 5 "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 2>/dev/null \
+        found=$(curl -4 -sSL --connect-timeout 3 --max-time 8 "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 2>/dev/null \
             | grep -oE 'rr[0-9]+---sn-[a-z0-9-]+\.googlevideo\.com' | sort -u | head -n 3)
     fi
     local all="$found
@@ -4086,7 +4131,7 @@ fix_youtube_now() {
 
     local orig_mode="$YOUTUBE_WS_MODE"
     local best_mode="" best_ok=-1 best_ms=999999
-    local m modes="multidisorder multisplit hostfakesplit ws-hfs ws-disorder ws-fake disabled"
+    local m modes="multisplit multidisorder hostfakesplit ws-hfs ws-disorder ws-fake disabled"
 
     printf "%-16s | %-6s | %-7s | %s\n" "Режим YouTube" "Итог" "Время" "Детали (YT API IMG GGC...)"
     echo "-----------------+--------+---------+----------------------------------"
@@ -4250,11 +4295,11 @@ menu_quick_fix() {
     while true; do
         clear_screen
         printf "${C_BOLD}${C_CYAN}=== БЫСТРАЯ ПОЧИНКА: YOUTUBE / DISCORD / ОБА ===${C_RESET}\n"
-        printf "  Стратегия: ${C_CYAN}%s${C_RESET} | Режим YouTube: ${C_CYAN}%s${C_RESET}\n\n" \
+        printf "  Стратегия: ${C_CYAN}%s${C_RESET} | Видео YouTube: ${C_CYAN}%s${C_RESET}\n\n" \
             "$(get_current_strategy)" "$YOUTUBE_WS_MODE"
-        printf "  ${C_GREEN}1. Починить YouTube${C_RESET} (подбор рабочего профиля *.googlevideo.com + тест)\n"
-        printf "  ${C_CYAN}2. Починить Discord${C_RESET} (Web + CDN + Файлы + голос UDP STUN + тест)\n"
-        printf "  ${C_YELLOW}3. Починить ОБА: YouTube + Discord${C_RESET} (комплексное восстановление)\n"
+        printf "  ${C_GREEN}1. Починить видео YouTube${C_RESET} (подбор рабочего обхода видеосерверов + проверка)\n"
+        printf "  ${C_CYAN}2. Починить Discord${C_RESET} (сайт, картинки, файлы и голосовой чат UDP)\n"
+        printf "  ${C_YELLOW}3. Починить ОБА: YouTube + Discord${C_RESET} (восстановить всё сразу)\n"
         echo "  0. Назад"
         printf "\nВыбор: "
         local ch=""
@@ -4274,19 +4319,19 @@ menu_quick_fix() {
 menu_tests_and_diagnostics() {
     while true; do
         clear_screen
-        printf "${C_BOLD}${C_CYAN}=== ТЕСТЫ, ГИБРИД И ДИАГНОСТИКА ===${C_RESET}\n"
-        printf "  Стратегия: ${C_CYAN}%s${C_RESET} | GameFilter: ${C_CYAN}%s(%s)${C_RESET} | YT: ${C_CYAN}%s${C_RESET}\n\n" \
+        printf "${C_BOLD}${C_CYAN}=== ПРОВЕРКА РАБОТЫ И СБОРКА СВОЕЙ СТРАТЕГИИ ===${C_RESET}\n"
+        printf "  Стратегия: ${C_CYAN}%s${C_RESET} | Игры: ${C_CYAN}%s(%s)${C_RESET} | YouTube: ${C_CYAN}%s${C_RESET}\n\n" \
             "$(get_current_strategy)" "$GAME_FILTER_MODE" "${GAME_UDP_STRATEGY:-flowseal}" "$YOUTUBE_WS_MODE"
 
-        echo "  1. Тест и рейтинг стратегий Flowseal (быстрый 8 шт. / полный все)"
-        printf "  ${C_CYAN}2. Собрать СВОЮ гибридную стратегию (лучшее для YouTube + Discord + CDN)${C_RESET}\n"
-        printf "  ${C_YELLOW}3. [ЭКСПЕРИМЕНТАЛЬНО] Конструктор blockcheck2 (YouTube + Discord/Голос + CDN + Игры)${C_RESET}\n"
-        printf "  ${C_YELLOW}4. [ЭКСПЕРИМЕНТАЛЬНО] Пробить свой домен или IP через blockcheck2${C_RESET}\n"
-        echo "  5. Тест игр (EU-узлы, высокие порты, UDP STUN, ICMP)"
-        echo "  6. Автоподбор лучшего режима Game Filter для игр"
-        echo "  7. Проверить свой IP или домен (напрямую vs обычная vs игровая)"
-        echo "  8. Проверить сервисы Google и видеосерверы *.googlevideo.com"
-        echo "  9. Диагностика роутера (FakeIP, fw4 offload, nftables, память)"
+        echo "  1. Проверить стратегии Flowseal (быстрый тест: YouTube + видео + Discord + UDP + сайты)"
+        printf "  ${C_CYAN}2. Собрать СВОЮ гибридную стратегию (лучшее для YouTube, Discord и сайтов)${C_RESET}\n"
+        echo "  3. Проверить игры и голос (серверы Европы, порты, UDP-пакеты, пинг)"
+        echo "  4. Проверить Google и видеосерверы YouTube (*.googlevideo.com)"
+        echo "  5. Проверить конкретный сайт или IP (напрямую или нужен обход)"
+        echo "  6. Диагностика роутера (поиск конфликтов, ускорение, память)"
+        echo "  7. Автоподбор настроек для игр"
+        printf "  ${C_YELLOW}8. [Расширенное] Автоподбор под провайдера (blockcheck2)${C_RESET}\n"
+        printf "  ${C_YELLOW}9. [Расширенное] Пробить свой сайт или IP через blockcheck2${C_RESET}\n"
         echo "  0. Назад"
         printf "\nВыбор: "
         local ch=""
@@ -4294,44 +4339,46 @@ menu_tests_and_diagnostics() {
         case "$ch" in
             1) run_benchmark_menu ;;
             2) menu_hybrid_builder ;;
-            3) menu_blockcheck2_builder ;;
-            4) menu_blockcheck2_target ;;
-            5)
+            3)
                 clear_screen
-                printf "${C_BOLD}Выполняю тест игровой связности...${C_RESET}\n\n"
+                printf "${C_BOLD}Выполняю проверку игр и UDP-пакетов...${C_RESET}\n\n"
                 run_games_check 0
                 if [ "$IPSET_MODE" != "any" ]; then
-                    printf "\n${C_YELLOW}Подсказка: сейчас IPSet=%s. Для зарубежных игровых IP рекомендуется IPSet=any.${C_RESET}\n" "$IPSET_MODE"
+                    printf "\n${C_YELLOW}Подсказка: сейчас охват IP=%s. Для зарубежных игровых серверов лучше «все зарубежные IP (any)».${C_RESET}\n" "$IPSET_MODE"
                 fi
                 pause
                 ;;
-            6) auto_tune_game_filter; pause ;;
-            7) menu_probe_target ;;
-            8) clear_screen; run_google_check; pause ;;
-            9) run_diagnostics; pause ;;
+            4) clear_screen; run_google_check; pause ;;
+            5) menu_probe_target ;;
+            6) run_diagnostics; pause ;;
+            7) auto_tune_game_filter; pause ;;
+            8) menu_blockcheck2_builder ;;
+            9) menu_blockcheck2_target ;;
             0|"") break ;;
         esac
     done
 }
 
 # ==============================================================================
-# SUBMENU 4: BYPASS, GAME & ACCELERATION SETTINGS
+# SUBMENU 5: BYPASS, GAME & ACCELERATION SETTINGS
 # ==============================================================================
 menu_settings() {
     while true; do
         clear_screen
-        local dbg_state="ВЫКЛ"
+        local dbg_state="ВЫКЛ" strip_state="ВКЛ"
         [ "$(get_debug_log_enabled)" = "1" ] && dbg_state="ВКЛ"
+        [ "${STRIP_IP_ID_ZERO:-1}" != "1" ] && strip_state="ВЫКЛ"
 
-        printf "${C_BOLD}${C_CYAN}=== НАСТРОЙКИ ОБХОДА, ИГР И УСКОРЕНИЯ ===${C_RESET}\n"
-        printf "${C_GRAY}(все изменения автоматически и тихо применяются к zapret2)${C_RESET}\n\n"
-        printf "  1. Game Filter (режим игр)        [%s]\n" "$GAME_FILTER_MODE"
-        printf "  2. UDP-стратегия игр              [%s]\n" "${GAME_UDP_STRATEGY:-flowseal}"
-        printf "  3. IPSet Filter (охват IP)        [%s]\n" "$IPSET_MODE"
-        printf "  4. YouTube / *.googlevideo.com    [%s]\n" "$YOUTUBE_WS_MODE"
-        printf "  5. Режим TTL фейков               [%s]\n" "$(get_ttl_label)"
-        printf "  6. Flow Offloading (ускорение)    [%s]\n" "$(get_flowoffload_status)"
-        printf "  7. Debug-лог zapret2 (для LuCI)   [%s]\n" "$dbg_state"
+        printf "${C_BOLD}${C_CYAN}=== НАСТРОЙКИ ОБХОДА И УСКОРЕНИЯ ===${C_RESET}\n"
+        printf "${C_GRAY}(все изменения автоматически применяются к zapret2)${C_RESET}\n\n"
+        printf "  1. Видео YouTube (обход видеосерверов)     [%s]\n" "$YOUTUBE_WS_MODE"
+        printf "  2. Обход для игр (игровые порты)           [%s]\n" "$GAME_FILTER_MODE"
+        printf "  3. Режим UDP-пакетов для игр               [%s]\n" "${GAME_UDP_STRATEGY:-flowseal}"
+        printf "  4. Какие сайты и IP обходить               [%s]\n" "$IPSET_MODE"
+        printf "  5. Убирать :ip_id=zero (защита от ТСПУ)    [%s]\n" "$strip_state"
+        printf "  6. Дальность фейк-пакетов (TTL)            [%s]\n" "$(get_ttl_label)"
+        printf "  7. Ускорение интернета (Flow Offloading)   [%s]\n" "$(get_flowoffload_status)"
+        printf "  8. Журнал отладки (Debug-лог для LuCI)     [%s]\n" "$dbg_state"
         echo "  0. Назад"
         printf "\nВыбор: "
         local ch="" sub=""
@@ -4339,58 +4386,20 @@ menu_settings() {
         case "$ch" in
             1)
                 echo ""
-                echo "  Режим Game Filter:"
-                echo "    1) disabled — выкл"
-                echo "    2) tcp      — только TCP 1024-65535"
-                echo "    3) udp      — только UDP 1024-65535"
-                echo "    4) all      — TCP + UDP 1024-65535 (максимальный охват игр)"
-                printf "  Выбор: "
-                ask_input sub
-                case "$sub" in
-                    1) GAME_FILTER_MODE="disabled"; silent_reapply_zapret2 ;;
-                    2) GAME_FILTER_MODE="tcp"; silent_reapply_zapret2 ;;
-                    3) GAME_FILTER_MODE="udp"; silent_reapply_zapret2 ;;
-                    4) GAME_FILTER_MODE="all"; silent_reapply_zapret2 ;;
-                esac
-                ;;
-            2)
-                case "${GAME_UDP_STRATEGY:-flowseal}" in
-                    flowseal)  GAME_UDP_STRATEGY="quic_ttl3" ;;
-                    quic_ttl3) GAME_UDP_STRATEGY="stun_d2" ;;
-                    *)         GAME_UDP_STRATEGY="flowseal" ;;
-                esac
-                silent_reapply_zapret2
-                ;;
-            3)
-                echo ""
-                echo "  Режим IPSet Filter:"
-                echo "    1) any    — все зарубежные IP (рекомендуется для сайтов и игр)"
-                echo "    2) loaded — только список подсетей Flowseal"
-                echo "    3) none   — отключить обход по IP (только по доменам)"
-                printf "  Выбор: "
-                ask_input sub
-                case "$sub" in
-                    1) IPSET_MODE="any"; silent_reapply_zapret2 ;;
-                    2) IPSET_MODE="loaded"; silent_reapply_zapret2 ;;
-                    3) IPSET_MODE="none"; silent_reapply_zapret2 ;;
-                esac
-                ;;
-            4)
-                echo ""
-                echo "  Профиль YouTube и *.googlevideo.com:"
-                echo "    1) multidisorder — рекомендуется (чистый multidisorder без ip_id=zero и wssize + QUIC drop: 100% локальные и EU GGC)"
-                echo "    2) multisplit    — чистый multisplit:seqovl=1 без ip_id=zero и wssize + QUIC drop"
-                echo "    3) hostfakesplit — hostfakesplit:nofake2 без wssize + QUIC drop"
-                echo "    4) ws-hfs        — RFC 7323 wssize + hostfakesplit + QUIC drop"
+                echo "  Как обходить видеосерверы YouTube (*.googlevideo.com):"
+                echo "    1) multisplit    — Рекомендуется (быстрый, без ip_id=zero, работает на ПК/ТВ/телефоне)"
+                echo "    2) multidisorder — Альтернативный чистый режим без ip_id=zero и wssize"
+                echo "    3) hostfakesplit — Подмена домена без сжатия окна"
+                echo "    4) ws-hfs        — Усиленный (RFC 7323 wssize + hostfakesplit)"
                 echo "    5) ws-disorder   — wssize + multidisorder"
                 echo "    6) ws-disorder2  — wssize + multidisorder2"
                 echo "    7) ws-fake       — wssize + fake + multidisorder"
-                echo "    8) disabled      — использовать только профиль из .bat"
+                echo "    8) disabled      — Оставить как в самой стратегии .bat"
                 printf "  Выбор: "
                 ask_input sub
                 case "$sub" in
-                    1) YOUTUBE_WS_MODE="multidisorder"; silent_reapply_zapret2 ;;
-                    2) YOUTUBE_WS_MODE="multisplit"; silent_reapply_zapret2 ;;
+                    1) YOUTUBE_WS_MODE="multisplit"; silent_reapply_zapret2 ;;
+                    2) YOUTUBE_WS_MODE="multidisorder"; silent_reapply_zapret2 ;;
                     3) YOUTUBE_WS_MODE="hostfakesplit"; silent_reapply_zapret2 ;;
                     4) YOUTUBE_WS_MODE="ws-hfs"; silent_reapply_zapret2 ;;
                     5) YOUTUBE_WS_MODE="ws-disorder"; silent_reapply_zapret2 ;;
@@ -4399,13 +4408,59 @@ menu_settings() {
                     8) YOUTUBE_WS_MODE="disabled"; silent_reapply_zapret2 ;;
                 esac
                 ;;
-            5)
+            2)
                 echo ""
-                echo "  Режим TTL для fake-пакетов:"
-                echo "    1) ttl5    — фиксированный ip_ttl=5 (надёжно на большинстве ТСПУ)"
-                echo "    2) autottl — ip_autottl=-2,3-20 на TCP + ip_ttl=${TTL_CUSTOM} на UDP"
-                echo "    3) custom  — задать свой фиксированный ip_ttl (1..19)"
-                echo "    4) off     — ничего не добавлять (чистый .bat из Flowseal)"
+                echo "  Обход игровых портов (1024-65535):"
+                echo "    1) all      — TCP + UDP (максимальная совместимость с играми)"
+                echo "    2) tcp      — Только TCP"
+                echo "    3) udp      — Только UDP"
+                echo "    4) disabled — Выключить"
+                printf "  Выбор: "
+                ask_input sub
+                case "$sub" in
+                    1) GAME_FILTER_MODE="all"; silent_reapply_zapret2 ;;
+                    2) GAME_FILTER_MODE="tcp"; silent_reapply_zapret2 ;;
+                    3) GAME_FILTER_MODE="udp"; silent_reapply_zapret2 ;;
+                    4) GAME_FILTER_MODE="disabled"; silent_reapply_zapret2 ;;
+                esac
+                ;;
+            3)
+                case "${GAME_UDP_STRATEGY:-flowseal}" in
+                    flowseal)  GAME_UDP_STRATEGY="quic_ttl3" ;;
+                    quic_ttl3) GAME_UDP_STRATEGY="stun_d2" ;;
+                    *)         GAME_UDP_STRATEGY="flowseal" ;;
+                esac
+                silent_reapply_zapret2
+                ;;
+            4)
+                echo ""
+                echo "  Какие сайты и IP отправлять в обход:"
+                echo "    1) any    — Все зарубежные IP (рекомендуется для сайтов и игр)"
+                echo "    2) loaded — Только подсети из списка Flowseal"
+                echo "    3) none   — Только по списку доменов"
+                printf "  Выбор: "
+                ask_input sub
+                case "$sub" in
+                    1) IPSET_MODE="any"; silent_reapply_zapret2 ;;
+                    2) IPSET_MODE="loaded"; silent_reapply_zapret2 ;;
+                    3) IPSET_MODE="none"; silent_reapply_zapret2 ;;
+                esac
+                ;;
+            5)
+                if [ "${STRIP_IP_ID_ZERO:-1}" = "1" ]; then
+                    STRIP_IP_ID_ZERO="0"
+                else
+                    STRIP_IP_ID_ZERO="1"
+                fi
+                silent_reapply_zapret2
+                ;;
+            6)
+                echo ""
+                echo "  Дальность фейк-пакетов (TTL):"
+                echo "    1) ttl5    — 5 хопов (рекомендуется на большинстве провайдеров)"
+                echo "    2) autottl — Автоподбор по расстоянию до сервера"
+                echo "    3) custom  — Задать своё число (1..19)"
+                echo "    4) off     — Не добавлять (чистая стратегия .bat)"
                 printf "  Выбор: "
                 ask_input sub
                 case "$sub" in
@@ -4422,12 +4477,12 @@ menu_settings() {
                     4) TTL_MODE="off"; silent_reapply_zapret2 ;;
                 esac
                 ;;
-            6)
+            7)
                 echo ""
-                echo "  Режим Flow Offloading:"
-                echo "    1) hardware в zapret2 + выкл в fw4 (Рекомендуется: максимальная скорость)"
-                echo "    2) software в zapret2 + выкл в fw4"
-                echo "    3) none     — отключить везде"
+                echo "  Ускорение интернета (Flow Offloading):"
+                echo "    1) hardware в zapret2 + выкл в fw4 (Рекомендуется: полная скорость)"
+                echo "    2) software в zapret2 + выкл в fw4 (Программное ускорение)"
+                echo "    3) none     — Выключить везде"
                 printf "  Выбор: "
                 ask_input sub
                 case "$sub" in
@@ -4436,7 +4491,7 @@ menu_settings() {
                     3) apply_flow_offloading "none" 1 ;;
                 esac
                 ;;
-            7)
+            8)
                 if is_zapret2_installed; then
                     if [ "$(get_debug_log_enabled)" = "1" ]; then
                         uci set zapret2.config.DAEMON_LOG_ENABLE='0'
@@ -4611,21 +4666,22 @@ show_menu() {
 
         printf "  Стратегия:   ${C_CYAN}%s${C_RESET}\n" "$(get_current_strategy)"
         printf "  Offloading:  %s\n" "$(get_flowoffload_status)"
-        printf "  Параметры:   Game=%s(%s) | IPSet=%s | YT=%s | TTL=%s\n" \
-            "$GAME_FILTER_MODE" "${GAME_UDP_STRATEGY:-flowseal}" "$IPSET_MODE" "$YOUTUBE_WS_MODE" "$TTL_MODE"
+        printf "  Параметры:   YouTube=%s | Игры=%s(%s) | IP=%s | Без ip_id=0:%s | TTL=%s\n" \
+            "$YOUTUBE_WS_MODE" "$GAME_FILTER_MODE" "${GAME_UDP_STRATEGY:-flowseal}" "$IPSET_MODE" \
+            "$([ "${STRIP_IP_ID_ZERO:-1}" = "1" ] && echo "ВКЛ" || echo "ВЫКЛ")" "$TTL_MODE"
         if [ "$(get_debug_log_enabled)" = "1" ]; then
-            printf "  Отладка:     ${C_YELLOW}Debug-лог ВКЛ (отключите после проверки в п.4 -> п.7)${C_RESET}\n"
+            printf "  Отладка:     ${C_YELLOW}Debug-лог ВКЛ (отключите после проверки в п.5 -> п.8)${C_RESET}\n"
         fi
         print_quick_warnings
         printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n"
 
-        printf "  ${C_GREEN}1. Автоматическая настройка (в 1 клик: установка + подбор лучшей)${C_RESET}\n"
-        echo "  2. Выбрать стратегию (Flowseal или собранная гибридная)"
-        printf "  ${C_YELLOW}3. Быстрая починка: YouTube / Discord / Оба${C_RESET}\n"
-        echo "  4. Тесты, сборка своей гибридной стратегии и диагностика"
-        echo "  5. Настройки обхода и игр (GameFilter, IPSet, YouTube, TTL, Offload)"
-        echo "  6. Мои домены и IP (список обхода и список исключений)"
-        echo "  7. Сервис и обновления (обновить листы, бэкап, zapret2, z2flow)"
+        printf "  ${C_GREEN}1. Автонастройка в 1 клик (поставить всё и подобрать лучшую)${C_RESET}\n"
+        printf "  ${C_YELLOW}2. Починить YouTube / Discord / Оба (быстрое восстановление)${C_RESET}\n"
+        echo "  3. Выбрать стратегию вручную (Flowseal или своя гибридная)"
+        echo "  4. Проверка работы и сборка своей стратегии (видео, UDP, гибрид)"
+        echo "  5. Настройки обхода (видео YouTube, игры, сайты, защита пакетов)"
+        echo "  6. Мои сайты и IP (добавить в обход или в исключения)"
+        echo "  7. Обновления, бэкап и управление zapret2"
         echo "  0. Выход"
         printf "${C_CYAN}============================================================${C_RESET}\n"
         printf "Выберите пункт (0-7): "
@@ -4637,8 +4693,8 @@ show_menu() {
 
         case "$choice" in
             1) auto_setup_all; pause ;;
-            2) menu_select_strategy ;;
-            3) menu_quick_fix ;;
+            2) menu_quick_fix ;;
+            3) menu_select_strategy ;;
             4) menu_tests_and_diagnostics ;;
             5) menu_settings ;;
             6) menu_user_domains ;;
@@ -4704,6 +4760,7 @@ case "${1:-}" in
         echo "strategy=$(get_current_strategy)"
         echo "offload=$(get_flowoffload_status)"
         echo "youtube_mode=${YOUTUBE_WS_MODE}"
+        echo "strip_ip_id_zero=${STRIP_IP_ID_ZERO:-1}"
         echo "ttl_mode=${TTL_MODE}"
         echo "debug_log=$(get_debug_log_enabled)"
         ;;
