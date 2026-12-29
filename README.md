@@ -1,4 +1,4 @@
-# z2flow v2.13 — Flowseal → OpenWrt zapret2 Manager & Hybrid Builder
+# z2flow v2.14 — Flowseal → OpenWrt zapret2 Manager & Hybrid Builder
 
 Компактный консольный менеджер, конструктор гибридных стратегий и конвертер [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) для роутеров OpenWrt на базе [1andrevich/zapret2-openwrt](https://github.com/1andrevich/zapret2-openwrt) (`nfqws2`).
 
@@ -30,21 +30,32 @@ z2flow
 
 ---
 
-## Компактное главное меню (6 разделов)
+## Компактное главное меню (7 разделов)
 
 ```text
  1. Автоматическая настройка (в 1 клик: установка + подбор лучшей)
  2. Выбрать стратегию (Flowseal или собранная гибридная)
- 3. Тесты, сборка своей гибридной стратегии и диагностика
- 4. Настройки обхода и игр (GameFilter, IPSet, YouTube, TTL, Offload)
- 5. Мои домены и IP (список обхода и список исключений)
- 6. Сервис и обновления (обновить листы, бэкап, zapret2, z2flow)
+ 3. Быстрая починка: YouTube / Discord / Оба
+ 4. Тесты, сборка своей гибридной стратегии и диагностика
+ 5. Настройки обхода и игр (GameFilter, IPSet, YouTube, TTL, Offload)
+ 6. Мои домены и IP (список обхода и список исключений)
+ 7. Сервис и обновления (обновить листы, бэкап, zapret2, z2flow)
  0. Выход
 ```
 
 ---
 
-## Возможности v2.13
+## Возможности v2.14
+
+- **Быстрая починка YouTube / Discord / Оба (`п. 3` или `--fix-youtube`, `--fix-discord`, `--fix-both`):**
+  - **Починить YouTube:** автоматически вытаскивает актуальные локальные и зарубежные видеосерверы `*.googlevideo.com` вашего провайдера, перебирает профили (`multidisorder`, `multisplit`, `hostfakesplit`, `ws-hfs`, `ws-disorder`, `ws-fake`, `disabled`), останавливается при 100% прохождении и сразу применяет рабочий режим;
+  - **Починить Discord:** проверяет `discord.com`, `cdn.discordapp.com`, вложения (`storage.googleapis.com`) и голосовой `UDP STUN (3478/19302)`, при проблемах подбирает и активирует рабочую стратегию;
+  - **Починить Оба:** комплексно восстанавливает и Discord, и YouTube в 1 клик.
+
+- **Новый профиль YouTube / `*.googlevideo.com` по умолчанию (`multidisorder` + `Youtube_Quic_Drop`):**
+  - чистый `multidisorder:pos=1,midsld` без `:ip_id=zero` и без `wssize` (провайдеры начали резать `:ip_id=zero` на видеосерверах `*.googlevideo.com`), в связке со сбросом проблемного YouTube QUIC (`Youtube_Quic_Drop`);
+  - работает на 100% локальных и европейских GGC-серверах на полной скорости `FLOWOFFLOAD=hardware`, не зависит от TCP Timestamps (стабильно работает и на Windows, и на телефонах, и на Smart TV).
+  - также доступен `multisplit` (`multisplit:pos=1,midsld:seqovl=1`) и прежние режимы (`hostfakesplit`, `ws-hfs`, `ws-disorder`, `ws-disorder2`, `ws-fake`, `disabled`).
 
 - **Надёжность, аудит BusyBox `ash` и исправления v2.13:**
   - устранены GNU-специфичные regex `\?` в `sed` (на OpenWrt musl BusyBox ссылки `https://...` больше не обрезались в `https`), добавлена строгая валидация IPv4-октетов (`0..255`), CIDR (`0..32`), отсечение `?query`/`#hash` и защита от дефисов/пустых аргументов;
@@ -103,6 +114,9 @@ z2flow
 
 ```sh
 z2flow --auto                           # Полная автонастройка в 1 команду
+z2flow --fix-youtube                    # Быстрая починка YouTube и *.googlevideo.com
+z2flow --fix-discord                    # Быстрая починка Discord (Web/CDN/Файлы/Голос)
+z2flow --fix-both                       # Комплексная починка YouTube + Discord (оба)
 z2flow --hybrid                         # Собрать и включить гибридную стратегию (из 8 лучших)
 z2flow --hybrid full                    # Собрать гибридную стратегию из ВСЕХ стратегий Flowseal
 z2flow --blockcheck2                    # [Эксп.] Собрать custom (BLOCKCHECK2).bat (YT+DC+CDN+Игры, тест без смены)

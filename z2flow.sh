@@ -1,10 +1,10 @@
 #!/bin/sh
-# z2flow v2.13 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
+# z2flow v2.14 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
 # Works on OpenWrt BusyBox ash (apk & opkg), zero GitHub API rate-limit issues, no Python/jq required.
 
 set -u
 
-Z2FLOW_VERSION="2.13"
+Z2FLOW_VERSION="2.14"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 USER_EXCLUDE_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/zapret-hosts-user-exclude.txt"
 
@@ -55,7 +55,7 @@ GAME_TCP_RANGE="1024-65535"
 GAME_UDP_RANGE="1024-65535"
 GAME_UDP_STRATEGY="flowseal"    # flowseal (default .bat) | quic_ttl3 (quic_4pda+ACTIVE_GAME ttl=3) | stun_d2 (legacy stun.bin + -d2)
 IPSET_MODE="any"                # any | loaded | none
-YOUTUBE_WS_MODE="ws-hfs"        # disabled | ws-hfs | hostfakesplit | ws-disorder | ws-disorder2 | ws-fake
+YOUTUBE_WS_MODE="multidisorder" # multidisorder | multisplit | hostfakesplit | ws-hfs | ws-disorder | ws-disorder2 | ws-fake | disabled
 TTL_MODE="ttl5"                 # ttl5 | autottl | custom | off
 TTL_CUSTOM="5"
 ACTIVE_STRATEGY=""
@@ -928,6 +928,28 @@ ${u_excl}
 
     if [ "$is_bc2" = "0" ]; then
     case "$YOUTUBE_WS_MODE" in
+        multidisorder)
+            # Clean multidisorder without ip_id=zero or wssize (bypasses local & EU GGC DPI, full HW Offload speed, works on Windows/Phone/TV) + QUIC drop
+            yws_profile="${yt_quic_drop}
+--name=Googlevideo
+--filter-tcp=443
+--hostlist-domains=googlevideo.com
+${u_excl}
+--payload=tls_client_hello
+--lua-desync=multidisorder:pos=1,midsld
+--new"
+            ;;
+        multisplit)
+            # Clean multisplit with seqovl=1 without ip_id=zero or wssize + QUIC drop
+            yws_profile="${yt_quic_drop}
+--name=Googlevideo
+--filter-tcp=443
+--hostlist-domains=googlevideo.com
+${u_excl}
+--payload=tls_client_hello
+--lua-desync=multisplit:pos=1,midsld:seqovl=1
+--new"
+            ;;
         ws-hfs)
             # RFC 7323 strip_scale + wssize:wsize=1 + hostfakesplit:nofake2 (100% GGC + full HW Offload speed) + QUIC drop
             ensure_wssize_noscale_lua
@@ -4006,7 +4028,248 @@ auto_setup_all() {
 }
 
 # ==============================================================================
-# SUBMENU 3: TESTS, HYBRID BUILDER & DIAGNOSTICS
+# QUICK REPAIR: FIX YOUTUBE / FIX DISCORD / FIX BOTH
+# ==============================================================================
+_discover_live_ggc_hosts() {
+    local found=""
+    if command -v curl >/dev/null 2>&1; then
+        found=$(curl -4 -sS --connect-timeout 3 --max-time 5 "https://www.youtube.com/watch?v=dQw4w9WgXcQ" 2>/dev/null \
+            | grep -oE 'rr[0-9]+---sn-[a-z0-9-]+\.googlevideo\.com' | sort -u | head -n 3)
+    fi
+    local all="$found
+rr1---sn-4g5ednsz.googlevideo.com
+rr4---sn-4g5lznl6.googlevideo.com
+rr3---sn-4g5ednks.googlevideo.com"
+    printf "%s\n" "$all" | awk 'NF && !seen[$0]++' | head -n 5
+}
+
+_eval_youtube_targets() {
+    # $1 = newline-separated GGC hosts; sets YT_OK, YT_TOT, YT_MS, YT_DET
+    local ggcs="$1" h
+    YT_OK=0; YT_TOT=0; YT_MS=0; YT_DET=""
+    for h in www.youtube.com youtubei.googleapis.com i.ytimg.com $ggcs; do
+        [ -z "$h" ] && continue
+        YT_TOT=$((YT_TOT + 1))
+        if test_one_url "https://${h}/generate_204" 0; then
+            YT_OK=$((YT_OK + 1))
+            YT_MS=$((YT_MS + LAST_TEST_MS))
+            YT_DET="${YT_DET} +"
+        else
+            YT_MS=$((YT_MS + 4000))
+            YT_DET="${YT_DET} -"
+        fi
+    done
+}
+
+fix_youtube_now() {
+    clear_screen
+    if ! is_zapret2_installed; then
+        printf "${C_RED}[!] zapret2 не установлен. Сначала запустите автонастройку (п. 1).${C_RESET}\n"
+        return 1
+    fi
+    ensure_assets_present || return 1
+
+    local sdir cur_strat
+    sdir=$(strat_dir)
+    cur_strat=$(get_current_strategy)
+    if [ -z "$cur_strat" ] || [ ! -f "${sdir}/${cur_strat}" ]; then
+        cur_strat="general (EXP).bat"
+    fi
+
+    printf "${C_BOLD}${C_CYAN}=== БЫСТРАЯ ПОЧИНКА YOUTUBE И ВИДЕОСЕРВЕРОВ (*.googlevideo.com) ===${C_RESET}\n"
+    printf "  Активная стратегия: ${C_CYAN}%s${C_RESET} | Текущий режим YouTube: ${C_CYAN}%s${C_RESET}\n\n" "$cur_strat" "$YOUTUBE_WS_MODE"
+
+    printf "${C_CYAN}[*] Определяю живые видеосерверы *.googlevideo.com для вашего провайдера...${C_RESET}\n"
+    local ggcs
+    ggcs=$(_discover_live_ggc_hosts)
+    printf "  Цели: www.youtube.com, youtubei, ytimg + %s\n\n" "$(printf "%s" "$ggcs" | tr '\n' ' ')"
+
+    local orig_mode="$YOUTUBE_WS_MODE"
+    local best_mode="" best_ok=-1 best_ms=999999
+    local m modes="multidisorder multisplit hostfakesplit ws-hfs ws-disorder ws-fake disabled"
+
+    printf "%-16s | %-6s | %-7s | %s\n" "Режим YouTube" "Итог" "Время" "Детали (YT API IMG GGC...)"
+    echo "-----------------+--------+---------+----------------------------------"
+
+    for m in $modes; do
+        YOUTUBE_WS_MODE="$m"
+        if ! convert_and_apply_bat "$cur_strat" 1 >/dev/null 2>&1; then
+            printf "%-16s | ${C_RED}FAIL${C_RESET}   |       - | ошибка запуска\n" "$m"
+            continue
+        fi
+        sleep 1
+        _eval_youtube_targets "$ggcs"
+        local col="$C_RED"
+        [ "$YT_OK" -eq "$YT_TOT" ] && col="$C_GREEN"
+        [ "$YT_OK" -gt $((YT_TOT / 2)) ] && [ "$YT_OK" -lt "$YT_TOT" ] && col="$C_YELLOW"
+        printf "%-16s | ${col}%2d/%-2d${C_RESET}  | %5dms |%s\n" "$m" "$YT_OK" "$YT_TOT" "$YT_MS" "$YT_DET"
+
+        if [ "$YT_OK" -gt "$best_ok" ] || { [ "$YT_OK" -eq "$best_ok" ] && [ "$YT_MS" -lt "$best_ms" ]; }; then
+            best_ok="$YT_OK"
+            best_ms="$YT_MS"
+            best_mode="$m"
+        fi
+        if [ "$YT_OK" -eq "$YT_TOT" ] && [ "$YT_TOT" -ge 5 ]; then
+            break
+        fi
+    done
+
+    if [ -z "$best_mode" ] || [ "$best_ok" -le 0 ]; then
+        YOUTUBE_WS_MODE="$orig_mode"
+        save_settings
+        convert_and_apply_bat "$cur_strat" 1 >/dev/null 2>&1 || true
+        printf "\n${C_RED}[!] Ни один профиль YouTube не ответил. Попробуйте «Собрать гибрид» или «blockcheck2».${C_RESET}\n"
+        return 1
+    fi
+
+    YOUTUBE_WS_MODE="$best_mode"
+    save_settings
+    convert_and_apply_bat "$cur_strat" 1 >/dev/null 2>&1
+    printf "\n${C_GREEN}[OK] YouTube починен! Включён режим '%s' (%d/%d, %d мс) на стратегии '%s'.${C_RESET}\n" \
+        "$best_mode" "$best_ok" "$YT_TOT" "$best_ms" "$cur_strat"
+    return 0
+}
+
+_eval_discord_targets() {
+    # Sets DC_OK, DC_TOT, DC_MS, DC_DET (Web, CDN, Files, Voice UDP STUN)
+    DC_OK=0; DC_TOT=4; DC_MS=0; DC_DET=""
+    if test_one_url "https://discord.com" 10000; then
+        DC_OK=$((DC_OK+1)); DC_MS=$((DC_MS+LAST_TEST_MS)); DC_DET="Web+"
+    else
+        DC_MS=$((DC_MS+4000)); DC_DET="Web-"
+    fi
+    if test_one_url "https://cdn.discordapp.com" 0; then
+        DC_OK=$((DC_OK+1)); DC_MS=$((DC_MS+LAST_TEST_MS)); DC_DET="$DC_DET CDN+"
+    else
+        DC_MS=$((DC_MS+4000)); DC_DET="$DC_DET CDN-"
+    fi
+    if test_one_url "https://discord-attachments-uploads-prd.storage.googleapis.com" 0; then
+        DC_OK=$((DC_OK+1)); DC_MS=$((DC_MS+LAST_TEST_MS)); DC_DET="$DC_DET Files+"
+    else
+        DC_MS=$((DC_MS+4000)); DC_DET="$DC_DET Files-"
+    fi
+    if test_udp_stun; then
+        DC_OK=$((DC_OK+1)); DC_DET="$DC_DET VoiceUDP+"
+    else
+        DC_MS=$((DC_MS+2000)); DC_DET="$DC_DET VoiceUDP-"
+    fi
+}
+
+fix_discord_now() {
+    clear_screen
+    if ! is_zapret2_installed; then
+        printf "${C_RED}[!] zapret2 не установлен. Сначала запустите автонастройку (п. 1).${C_RESET}\n"
+        return 1
+    fi
+    ensure_assets_present || return 1
+
+    local sdir cur_strat orig_strat
+    sdir=$(strat_dir)
+    cur_strat=$(get_current_strategy)
+    orig_strat="$cur_strat"
+
+    printf "${C_BOLD}${C_CYAN}=== БЫСТРАЯ ПОЧИНКА DISCORD (WEB + CDN + ФАЙЛЫ + ГОЛОС UDP) ===${C_RESET}\n"
+    printf "  Текущая стратегия: ${C_CYAN}%s${C_RESET}\n\n" "$cur_strat"
+
+    local cand_list="" s
+    [ -n "$cur_strat" ] && [ -f "${sdir}/${cur_strat}" ] && cand_list="${cur_strat}"
+    for s in "$HYBRID_STRAT_NAME" "general (EXP).bat" "general (ALT13).bat" "general (ALT9).bat" "general (ALT3).bat" "general (SIMPLE FAKE).bat" "general (ALT11).bat"; do
+        [ -f "${sdir}/${s}" ] || continue
+        printf "%s\n" "$cand_list" | grep -Fxq -- "$s" && continue
+        cand_list="${cand_list}
+${s}"
+    done
+
+    printf "%-32s | %-5s | %-7s | %s\n" "Стратегия" "Итог" "Время" "Детали"
+    echo "---------------------------------+-------+---------+------------------------------"
+
+    local best_s="" best_ok=-1 best_ms=999999
+    local tmp_list="/tmp/z2_fixdc.list"
+    printf "%s\n" "$cand_list" | awk 'NF' > "$tmp_list"
+
+    while IFS= read -r s; do
+        [ -z "$s" ] && continue
+        if [ "$s" != "$(get_current_strategy)" ] || ! is_zapret2_running; then
+            if ! convert_and_apply_bat "$s" 1 >/dev/null 2>&1; then
+                printf "%-32s | ${C_RED}FAIL${C_RESET}  |       - | ошибка запуска\n" "$s"
+                continue
+            fi
+            sleep 1
+        fi
+        _eval_discord_targets
+        local col="$C_RED"
+        [ "$DC_OK" -eq "$DC_TOT" ] && col="$C_GREEN"
+        [ "$DC_OK" -eq 3 ] && col="$C_YELLOW"
+        printf "%-32s | ${col}%d/%d${C_RESET}   | %5dms | %s\n" "$s" "$DC_OK" "$DC_TOT" "$DC_MS" "$DC_DET"
+
+        if [ "$DC_OK" -gt "$best_ok" ] || { [ "$DC_OK" -eq "$best_ok" ] && [ "$DC_MS" -lt "$best_ms" ]; }; then
+            best_ok="$DC_OK"
+            best_ms="$DC_MS"
+            best_s="$s"
+        fi
+        if [ "$DC_OK" -eq "$DC_TOT" ]; then
+            break
+        fi
+    done < "$tmp_list"
+    rm -f "$tmp_list"
+
+    if [ -z "$best_s" ] || [ "$best_ok" -le 0 ]; then
+        [ -n "$orig_strat" ] && [ -f "${sdir}/${orig_strat}" ] && convert_and_apply_bat "$orig_strat" 1 >/dev/null 2>&1 || true
+        printf "\n${C_RED}[!] Не удалось подобрать рабочую стратегию для Discord.${C_RESET}\n"
+        return 1
+    fi
+
+    ACTIVE_STRATEGY="$best_s"
+    save_settings
+    convert_and_apply_bat "$best_s" 1 >/dev/null 2>&1
+    printf "\n${C_GREEN}[OK] Discord починен! Активная стратегия: '%s' (%d/%d, %d мс).${C_RESET}\n" \
+        "$best_s" "$best_ok" "$DC_TOT" "$best_ms"
+    return 0
+}
+
+fix_both_now() {
+    clear_screen
+    printf "${C_BOLD}${C_CYAN}=== КОМПЛЕКСНАЯ ПОЧИНКА: DISCORD + YOUTUBE (ОБА) ===${C_RESET}\n\n"
+    local rc_dc=0 rc_yt=0
+    fix_discord_now || rc_dc=$?
+    echo ""
+    printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n"
+    echo ""
+    fix_youtube_now || rc_yt=$?
+    echo ""
+    printf "${C_BOLD}${C_GREEN}=== ИТОГ КОМПЛЕКСНОЙ ПОЧИНКИ ===${C_RESET}\n"
+    printf "  Стратегия:     %s\n" "$(get_current_strategy)"
+    printf "  Режим YouTube: %s\n" "$YOUTUBE_WS_MODE"
+    printf "  Статус:        Discord=%s | YouTube=%s\n" \
+        "$([ "$rc_dc" = "0" ] && echo "OK" || echo "WARN")" \
+        "$([ "$rc_yt" = "0" ] && echo "OK" || echo "WARN")"
+    [ "$rc_dc" = "0" ] && [ "$rc_yt" = "0" ]
+}
+
+menu_quick_fix() {
+    while true; do
+        clear_screen
+        printf "${C_BOLD}${C_CYAN}=== БЫСТРАЯ ПОЧИНКА: YOUTUBE / DISCORD / ОБА ===${C_RESET}\n"
+        printf "  Стратегия: ${C_CYAN}%s${C_RESET} | Режим YouTube: ${C_CYAN}%s${C_RESET}\n\n" \
+            "$(get_current_strategy)" "$YOUTUBE_WS_MODE"
+        printf "  ${C_GREEN}1. Починить YouTube${C_RESET} (подбор рабочего профиля *.googlevideo.com + тест)\n"
+        printf "  ${C_CYAN}2. Починить Discord${C_RESET} (Web + CDN + Файлы + голос UDP STUN + тест)\n"
+        printf "  ${C_YELLOW}3. Починить ОБА: YouTube + Discord${C_RESET} (комплексное восстановление)\n"
+        echo "  0. Назад"
+        printf "\nВыбор: "
+        local ch=""
+        ask_input ch
+        case "$ch" in
+            1) fix_youtube_now; pause ;;
+            2) fix_discord_now; pause ;;
+            3) fix_both_now; pause ;;
+            0|"") break ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# SUBMENU 4: TESTS, HYBRID BUILDER & DIAGNOSTICS
 # ==============================================================================
 menu_tests_and_diagnostics() {
     while true; do
@@ -4115,21 +4378,25 @@ menu_settings() {
             4)
                 echo ""
                 echo "  Профиль YouTube и *.googlevideo.com:"
-                echo "    1) ws-hfs        — рекомендуется (RFC 7323 wssize + hostfakesplit + QUIC drop: 100% GGC + полная скорость HW Offload)"
-                echo "    2) hostfakesplit — только hostfakesplit:nofake2 без wssize + QUIC drop"
-                echo "    3) ws-disorder   — wssize + multidisorder"
-                echo "    4) ws-disorder2  — wssize + multidisorder2"
-                echo "    5) ws-fake       — wssize + fake + multidisorder"
-                echo "    6) disabled      — использовать только профиль из .bat"
+                echo "    1) multidisorder — рекомендуется (чистый multidisorder без ip_id=zero и wssize + QUIC drop: 100% локальные и EU GGC)"
+                echo "    2) multisplit    — чистый multisplit:seqovl=1 без ip_id=zero и wssize + QUIC drop"
+                echo "    3) hostfakesplit — hostfakesplit:nofake2 без wssize + QUIC drop"
+                echo "    4) ws-hfs        — RFC 7323 wssize + hostfakesplit + QUIC drop"
+                echo "    5) ws-disorder   — wssize + multidisorder"
+                echo "    6) ws-disorder2  — wssize + multidisorder2"
+                echo "    7) ws-fake       — wssize + fake + multidisorder"
+                echo "    8) disabled      — использовать только профиль из .bat"
                 printf "  Выбор: "
                 ask_input sub
                 case "$sub" in
-                    1) YOUTUBE_WS_MODE="ws-hfs"; silent_reapply_zapret2 ;;
-                    2) YOUTUBE_WS_MODE="hostfakesplit"; silent_reapply_zapret2 ;;
-                    3) YOUTUBE_WS_MODE="ws-disorder"; silent_reapply_zapret2 ;;
-                    4) YOUTUBE_WS_MODE="ws-disorder2"; silent_reapply_zapret2 ;;
-                    5) YOUTUBE_WS_MODE="ws-fake"; silent_reapply_zapret2 ;;
-                    6) YOUTUBE_WS_MODE="disabled"; silent_reapply_zapret2 ;;
+                    1) YOUTUBE_WS_MODE="multidisorder"; silent_reapply_zapret2 ;;
+                    2) YOUTUBE_WS_MODE="multisplit"; silent_reapply_zapret2 ;;
+                    3) YOUTUBE_WS_MODE="hostfakesplit"; silent_reapply_zapret2 ;;
+                    4) YOUTUBE_WS_MODE="ws-hfs"; silent_reapply_zapret2 ;;
+                    5) YOUTUBE_WS_MODE="ws-disorder"; silent_reapply_zapret2 ;;
+                    6) YOUTUBE_WS_MODE="ws-disorder2"; silent_reapply_zapret2 ;;
+                    7) YOUTUBE_WS_MODE="ws-fake"; silent_reapply_zapret2 ;;
+                    8) YOUTUBE_WS_MODE="disabled"; silent_reapply_zapret2 ;;
                 esac
                 ;;
             5)
@@ -4354,13 +4621,14 @@ show_menu() {
 
         printf "  ${C_GREEN}1. Автоматическая настройка (в 1 клик: установка + подбор лучшей)${C_RESET}\n"
         echo "  2. Выбрать стратегию (Flowseal или собранная гибридная)"
-        echo "  3. Тесты, сборка своей гибридной стратегии и диагностика"
-        echo "  4. Настройки обхода и игр (GameFilter, IPSet, YouTube, TTL, Offload)"
-        echo "  5. Мои домены и IP (список обхода и список исключений)"
-        echo "  6. Сервис и обновления (обновить листы, бэкап, zapret2, z2flow)"
+        printf "  ${C_YELLOW}3. Быстрая починка: YouTube / Discord / Оба${C_RESET}\n"
+        echo "  4. Тесты, сборка своей гибридной стратегии и диагностика"
+        echo "  5. Настройки обхода и игр (GameFilter, IPSet, YouTube, TTL, Offload)"
+        echo "  6. Мои домены и IP (список обхода и список исключений)"
+        echo "  7. Сервис и обновления (обновить листы, бэкап, zapret2, z2flow)"
         echo "  0. Выход"
         printf "${C_CYAN}============================================================${C_RESET}\n"
-        printf "Выберите пункт (0-6): "
+        printf "Выберите пункт (0-7): "
         local choice=""
         if ! ask_input choice; then
             echo ""
@@ -4370,10 +4638,11 @@ show_menu() {
         case "$choice" in
             1) auto_setup_all; pause ;;
             2) menu_select_strategy ;;
-            3) menu_tests_and_diagnostics ;;
-            4) menu_settings ;;
-            5) menu_user_domains ;;
-            6) menu_service ;;
+            3) menu_quick_fix ;;
+            4) menu_tests_and_diagnostics ;;
+            5) menu_settings ;;
+            6) menu_user_domains ;;
+            7) menu_service ;;
             0) clear_screen; exit 0 ;;
         esac
     done
@@ -4390,6 +4659,9 @@ case "${1:-}" in
         echo "Использование: z2flow [опция]"
         echo "  (без аргументов)          интерактивное меню"
         echo "  --auto                    автоматическая настройка в 1 клик"
+        echo "  --fix-youtube             быстрая починка YouTube (*.googlevideo.com)"
+        echo "  --fix-discord             быстрая починка Discord (Web/CDN/Файлы/Голос)"
+        echo "  --fix-both                комплексная починка YouTube + Discord"
         echo "  --apply <стратегия.bat>   применить указанную стратегию"
         echo "  --list                    список доступных стратегий"
         echo "  --hybrid [quick|full]     собрать свою гибридную стратегию"
@@ -4403,6 +4675,9 @@ case "${1:-}" in
         echo "  --doctor | --status"
         ;;
     --auto)               auto_setup_all ;;
+    --fix-youtube)        fix_youtube_now ;;
+    --fix-discord)        fix_discord_now ;;
+    --fix-both)           fix_both_now ;;
     --hybrid)             run_hybrid_cli "${2:-quick}" ;;
     --blockcheck2)        run_blockcheck2_builder "${2:-fast}" 0 "${3:-keep}" ;;
     --blockcheck2-target) run_blockcheck2_target "${2:-}" "${3:-fast}" 0 ;;
