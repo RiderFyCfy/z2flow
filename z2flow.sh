@@ -1,10 +1,10 @@
 #!/bin/sh
-# z2flow v2.16 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
+# z2flow v2.17 - Flowseal zapret-discord-youtube -> OpenWrt zapret2 (1andrevich) Manager & Hybrid Builder
 # Works on OpenWrt BusyBox ash (apk & opkg), zero GitHub API rate-limit issues, no Python/jq required.
 
 set -u
 
-Z2FLOW_VERSION="2.16"
+Z2FLOW_VERSION="2.17"
 Z2FLOW_SELF_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/z2flow.sh"
 USER_EXCLUDE_URL="https://raw.githubusercontent.com/RiderFyCfy/z2flow/refs/heads/main/zapret-hosts-user-exclude.txt"
 
@@ -5069,10 +5069,74 @@ menu_service() {
     done
 }
 
+compare_semver() {
+    # Returns 0 (true) if $2 (remote) > $1 (local), else 1
+    awk -v loc="$1" -v rem="$2" 'BEGIN {
+        gsub(/^[^0-9]*/, "", loc); gsub(/^[^0-9]*/, "", rem)
+        nl = split(loc, l, /[^0-9]+/); nr = split(rem, r, /[^0-9]+/)
+        m = (nl > nr ? nl : nr); if (m < 3) m = 3
+        for (i = 1; i <= m; i++) {
+            li = (i <= nl ? l[i] + 0 : 0)
+            ri = (i <= nr ? r[i] + 0 : 0)
+            if (ri > li) exit 0
+            if (ri < li) exit 1
+        }
+        exit 1
+    }'
+}
+
+ask_yes_no_strict() {
+    # $1 = prompt; returns 0 on yes, 1 on no/EOF
+    local prompt="$1" ans=""
+    while true; do
+        printf "%s" "$prompt"
+        if ! ask_input ans; then
+            echo ""
+            return 1
+        fi
+        if is_yes "$ans"; then return 0; fi
+        if is_no  "$ans"; then return 1; fi
+        printf "${C_GRAY}  Пожалуйста, введите y (да) или n (нет).${C_RESET}\n"
+    done
+}
+
+check_startup_self_update() {
+    local skip_check="${1:-0}"
+    [ "$skip_check" = "1" ] && return 0
+
+    printf "${C_GRAY}[*] Проверяю обновления z2flow...${C_RESET}\n"
+    local remote_ver=""
+    if command -v curl >/dev/null 2>&1; then
+        remote_ver=$(curl -fsSL --connect-timeout 2 --max-time 4 "${Z2FLOW_SELF_URL}?t=$(date +%s)" 2>/dev/null \
+            | head -n 15 | sed -n 's/^Z2FLOW_VERSION="\([^"]*\)".*/\1/p' | head -n 1)
+    elif command -v wget >/dev/null 2>&1; then
+        remote_ver=$(wget -q -T 4 -O - "${Z2FLOW_SELF_URL}?t=$(date +%s)" 2>/dev/null \
+            | head -n 15 | sed -n 's/^Z2FLOW_VERSION="\([^"]*\)".*/\1/p' | head -n 1)
+    fi
+
+    if [ -n "$remote_ver" ] && compare_semver "$Z2FLOW_VERSION" "$remote_ver"; then
+        clear_screen
+        printf "${C_BOLD}${C_YELLOW}============================================================${C_RESET}\n"
+        printf "${C_BOLD}${C_YELLOW}   ДОСТУПНО ОБНОВЛЕНИЕ Z2FLOW!${C_RESET}\n"
+        printf "   Установлена: ${C_CYAN}v%s${C_RESET}  ->  Новая версия: ${C_GREEN}v%s${C_RESET}\n" "$Z2FLOW_VERSION" "$remote_ver"
+        printf "${C_BOLD}${C_YELLOW}============================================================${C_RESET}\n\n"
+        if ask_yes_no_strict "Обновить z2flow сейчас? [y/n]: "; then
+            install_self_binary
+            if [ -x /usr/bin/z2flow ]; then
+                printf "${C_CYAN}[*] Перезапускаю z2flow в новую версию v%s...${C_RESET}\n" "$remote_ver"
+                sleep 1
+                exec /usr/bin/z2flow --no-update-check
+            fi
+            pause
+        fi
+    fi
+}
+
 # ==============================================================================
-# COMPACT MAIN MENU (6 CLEAN SECTIONS)
+# COMPACT MAIN MENU (7 CLEAN SECTIONS)
 # ==============================================================================
 show_menu() {
+    check_startup_self_update "${1:-0}"
     while true; do
         clear_screen
         printf "${C_BOLD}${C_CYAN}============================================================${C_RESET}\n"
@@ -5134,7 +5198,8 @@ init_dirs
 load_settings
 
 case "${1:-}" in
-    "")                   show_menu ;;
+    "")                   show_menu 0 ;;
+    --no-update-check)    show_menu 1 ;;
     -h|--help)
         echo "z2flow v${Z2FLOW_VERSION} — Flowseal -> OpenWrt zapret2 Manager"
         echo "Использование: z2flow [опция]"

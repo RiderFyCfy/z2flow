@@ -1,4 +1,4 @@
-# z2flow v2.16 — Flowseal → OpenWrt zapret2 Manager & Hybrid Builder
+# z2flow v2.17 — Flowseal → OpenWrt zapret2 Manager & Hybrid Builder
 
 Компактный консольный менеджер, конструктор гибридных стратегий и конвертер [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) для роутеров OpenWrt на базе [1andrevich/zapret2-openwrt](https://github.com/1andrevich/zapret2-openwrt) (`nfqws2`).
 
@@ -45,7 +45,10 @@ z2flow
 
 ---
 
-## Возможности v2.16
+## Возможности v2.17
+
+- **Автопроверка обновлений при каждом открытии `z2flow` (`[y/n]`):**
+  - при каждом интерактивном запуске `z2flow` проверяет актуальную версию на GitHub (таймаут 4 сек, не тормозит при отсутствии интернета); если вышла новая версия — сразу выводит предупреждение и спрашивает `Обновить z2flow сейчас? [y/n]`, при ответе `y` обновляет `/usr/bin/z2flow` с проверкой `sh -n` и автоматически перезапускается в новую версию (пропустить: `z2flow --no-update-check`).
 
 - **Умная автопроверка флагов провайдера (`:ip_id=zero` и `wssize`) ПЕРЕД обрезкой (`--probe-flags` / `п. 5 -> п. 5`):**
   - `z2flow` больше не режет `:ip_id=zero` вслепую: перед включением обрезки проводится живой A/B-тест (с `:ip_id=zero` vs без него на `YouTube`, живом `*.googlevideo.com`, `Discord` и `PortWatch`), а также тест сжатия окна `wssize` на видеосервере YouTube;
